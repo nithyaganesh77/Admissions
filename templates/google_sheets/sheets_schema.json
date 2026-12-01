@@ -1,0 +1,29 @@
+{
+  "spreadsheet_tabs": {
+    "Master_Admissions": [
+      "IA_Number", "Admission_Date", "Student_Name", "Parent_Name",
+      "Class_Grade", "Board", "Parent_Phone", "Student_Phone",
+      "Agreed_Fee", "Paid_Amount", "Balance_Fee", "Total_Terms",
+      "Next_Due_Date", "GimBooks_Invoice_No", "Invoice_PDF_URL",
+      "Admission_Status", "Onboarding_Status", "Last_Updated"
+    ],
+    "Group_Directory": [
+      "Class_Grade", "Board", "WhatsApp_Group_JID", "Group_Invite_Link"
+    ],
+    "Enquiries": [
+      "Enquiry_ID", "Student_Name", "Parent_Name", "Parent_Phone",
+      "Class_Grade", "Board", "Enquiry_Source", "Followup_Status"
+    ],
+    "Payment_History": [
+      "IA_Number", "Transaction_Ref", "Installment_No", "Amount_Paid",
+      "GimBooks_Invoice_No", "Invoice_PDF_URL", "Payment_Timestamp"
+    ],
+    "Billing_Queue": [
+      "Queue_ID", "IA_Number", "Customer_Name", "Amount_Paid",
+      "Agreed_Fee", "Balance_Fee", "Status", "Created_At"
+    ],
+    "Automation_Logs": [
+      "Workflow_Name", "Execution_ID", "Status", "Error_Message_Masked", "Timestamp"
+    ]
+  }
+}

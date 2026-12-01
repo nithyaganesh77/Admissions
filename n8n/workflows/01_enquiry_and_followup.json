@@ -1,0 +1,881 @@
+{
+  "name": "01_enquiry_and_followup",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## SECTION A: TRIGGERS & INPUTS (Blue)\nWalk-in, Phone Call, WhatsApp, Status Update & Daily Follow-Up",
+        "height": 680,
+        "width": 260,
+        "color": 5
+      },
+      "id": "sn-w1-a",
+      "name": "Sticky Note - Triggers",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        140,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## SECTION B: VALIDATION & ROUTING (Yellow)\nPhone normalization (+91), input validation & event routing",
+        "height": 420,
+        "width": 280,
+        "color": 1
+      },
+      "id": "sn-w1-b",
+      "name": "Sticky Note - Validation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## SECTION C: DB & GENIECAMPUS (Read-Only Downstream)\nSibling-safe deduplication, PostgreSQL local copy & HMAC-verified GenieCampus enquiry intake (no writes back to GenieCampus)",
+        "height": 340,
+        "width": 280,
+        "color": 6
+      },
+      "id": "sn-w1-c",
+      "name": "Sticky Note - DB Logic",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## SECTION D & E: SHEETS & NOTIFICATIONS (Green/Orange)\nGoogle Sheets Enquiries sync, WhatsApp Ack & Daily Follow-Ups",
+        "height": 680,
+        "width": 520,
+        "color": 4
+      },
+      "id": "sn-w1-de",
+      "name": "Sticky Note - Integrations & Notifications",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1080,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## SECTION F: INLINE ERROR HANDLING & RETRIES (Red)\nCaptures validation, API, and DB errors with masked PII",
+        "height": 260,
+        "width": 460,
+        "color": 3
+      },
+      "id": "sn-w1-f",
+      "name": "Sticky Note - Errors",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enquiry-walkin",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "w1-wh-walkin",
+      "name": "Webhook Walk-In",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        140
+      ],
+      "webhookId": "ia-w1-walkin"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enquiry-call",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "w1-wh-call",
+      "name": "Webhook Phone Call",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        260
+      ],
+      "webhookId": "ia-w1-call"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enquiry-msg",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "w1-wh-msg",
+      "name": "Webhook WhatsApp",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        380
+      ],
+      "webhookId": "ia-w1-msg"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "enquiry-status-update",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "w1-wh-status",
+      "name": "Webhook Status Update",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        500
+      ],
+      "webhookId": "ia-w1-status"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 * * *"
+            }
+          ]
+        }
+      },
+      "id": "w1-cron-fu",
+      "name": "Daily Follow-Up Schedule (10AM IST)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        180,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "followup-run",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "w1-wh-fu",
+      "name": "Webhook Follow-Up Run",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        180,
+        740
+      ],
+      "webhookId": "ia-w1-followup-run"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst raw = item.body || item;\nconst normPhone = (p) => {\n  if (!p) throw new Error('Phone number is required');\n  let d = String(p).replace(/\\D/g, '');\n  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);\n  else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);\n  if (!/^[6-9]\\d{9}$/.test(d)) throw new Error('Invalid Indian mobile number: expected 10 digits starting with 6-9');\n  return `+91${d}`;\n};\nif (!raw.student_name || !raw.parent_name || !raw.class_grade || !raw.board) {\n  throw new Error('Missing required fields: student_name, parent_name, class_grade, board');\n}\nreturn [{\n  json: {\n    student_name: String(raw.student_name).trim(),\n    parent_name: String(raw.parent_name).trim(),\n    parent_phone: normPhone(raw.parent_phone),\n    student_phone: raw.student_phone ? normPhone(raw.student_phone) : null,\n    class_grade: String(raw.class_grade).trim(),\n    board: String(raw.board).trim(),\n    subjects: Array.isArray(raw.subjects) ? raw.subjects : [],\n    enquiry_source: raw.enquiry_source || 'walk_in',\n    whatsapp_consent: Boolean(raw.whatsapp_consent),\n    assigned_counselor: raw.assigned_counselor || 'Admissions Desk',\n    notes: raw.notes || ''\n  }\n}];"
+      },
+      "id": "w1-code-norm",
+      "name": "Normalize & Validate Enquiry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        260
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/enquiries",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "w1-http-upsert",
+      "name": "Upsert Enquiry & Sibling-Safe Dedup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ ($env.BACKEND_INTERNAL_URL || 'http://backend:8000') + '/api/v1/enquiries/' + ($json.body?.enquiry_id || $json.enquiry_id) + '/status' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ followup_status: $json.body?.followup_status || $json.followup_status, next_followup_at: $json.body?.next_followup_at || null, assigned_counselor: $json.body?.assigned_counselor || null, notes: $json.body?.notes || '' }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "w1-http-status",
+      "name": "Update Enquiry Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        500
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "w1-resp-status",
+      "name": "Respond Status Update",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        760,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "c-new",
+              "leftValue": "={{ $json.action }}",
+              "rightValue": "created",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "c-cons",
+              "leftValue": "={{ $json.enquiry.whatsapp_consent }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          }
+        }
+      },
+      "id": "w1-if-ack",
+      "name": "New Enquiry & Consent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/whatsapp/send",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ to_phone: $json.enquiry.parent_phone, template_name: 'enquiry_acknowledgement', message_type: 'enquiry_ack', consent_granted: true, body_params: [$json.enquiry.parent_name, $json.enquiry.student_name, $json.enquiry.class_grade, $json.enquiry.board] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "w1-http-wa",
+      "name": "Send WhatsApp Acknowledgement",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/sheets/sync",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ tab_name: 'Enquiries', row_key: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.id, values: { Enquiry_ID: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.id, Enquiry_Date: new Date().toISOString().slice(0,10), Student_Name: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.student_name, Parent_Name: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.parent_name, Parent_Phone: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.masked_parent_phone, Student_Phone: '', Class_Grade: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.class_grade, Board: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.board, Subjects: ($('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.subjects || []).join(', '), Enquiry_Source: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.enquiry_source, Status: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.followup_status, Followup_Date: $('Upsert Enquiry & Sibling-Safe Dedup').item.json.enquiry.next_followup_at || '', Counselor: 'Counselor', Notes: '', WhatsApp_Consent: 'Yes', Last_Updated: new Date().toISOString() } }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "w1-http-sheets",
+      "name": "Sync Enquiry to Google Sheets",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        280
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $('Upsert Enquiry & Sibling-Safe Dedup').item.json }}",
+        "options": {}
+      },
+      "id": "w1-resp-enq",
+      "name": "Respond Enquiry Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1600,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/enquiries/followups",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        }
+      },
+      "id": "w1-http-fu-get",
+      "name": "Fetch Pending Follow-Ups",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const list = $input.first().json.followups || [];\nif (list.length === 0) return [{ json: { empty: true, count: 0 } }];\nreturn list.map(e => ({ json: { ...e, empty: false, count: list.length } }));"
+      },
+      "id": "w1-code-fu-split",
+      "name": "Split Pending Follow-Ups",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "c-has-id",
+              "leftValue": "={{ $json.id ? \"yes\" : \"no\" }}",
+              "rightValue": "yes",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and"
+        }
+      },
+      "id": "w1-if-fu",
+      "name": "Has Follow-Ups?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.BACKEND_INTERNAL_URL || 'http://backend:8000') + '/api/v1/enquiries/followups/' + $json.id + '/mark-reminded' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        }
+      },
+      "id": "w1-http-fu-mark",
+      "name": "Mark Follow-Up Reminded",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1260,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const list = $('Fetch Pending Follow-Ups').first().json.followups || [];\nreturn [{ json: { status: 'followup_check_completed', processed: list.length } }];"
+      },
+      "id": "w1-resp-fu",
+      "name": "Respond Follow-Up Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/logs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $env.BACKEND_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ workflow_name: '01_enquiry_and_followup', status: 'error', error_message: String($json.error?.message || $json.message || 'Enquiry workflow error').replace(/\\+?91[6-9]\\d{9}/g, '+91******XXXX'), metadata: { source: 'inline_error_branch' } }) }}"
+      },
+      "id": "w1-http-err-log",
+      "name": "Log Enquiry Error (Masked)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: true, message: $('Log Enquiry Error (Masked)').item.json.log_id ? 'Request failed and logged' : 'Validation or processing error' } }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "w1-resp-err",
+      "name": "Respond Error (422)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1060,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "geniecampus-enquiry",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "gc-enq-webhook",
+      "name": "Webhook GenieCampus Enquiry",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        860
+      ],
+      "webhookId": "geniecampus-enquiry"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.BACKEND_INTERNAL_URL || 'http://backend:8000'}}/api/v1/webhooks/geniecampus",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Intellekt-Event-Id",
+              "value": "={{$json.headers['x-intellekt-event-id'] || ''}}"
+            },
+            {
+              "name": "X-Intellekt-Timestamp",
+              "value": "={{$json.headers['x-intellekt-timestamp'] || ''}}"
+            },
+            {
+              "name": "X-Intellekt-Signature",
+              "value": "={{$json.headers['x-intellekt-signature'] || ''}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "gc-enq-forward",
+      "name": "Forward GenieCampus Enquiry Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        860
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "gc-enq-respond",
+      "name": "Respond GenieCampus Enquiry",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        740,
+        860
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Walk-In": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate Enquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Phone Call": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate Enquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Validate Enquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Status Update": {
+      "main": [
+        [
+          {
+            "node": "Update Enquiry Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily Follow-Up Schedule (10AM IST)": {
+      "main": [
+        [
+          {
+            "node": "Fetch Pending Follow-Ups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Follow-Up Run": {
+      "main": [
+        [
+          {
+            "node": "Fetch Pending Follow-Ups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Validate Enquiry": {
+      "main": [
+        [
+          {
+            "node": "Upsert Enquiry & Sibling-Safe Dedup",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Enquiry Error (Masked)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Enquiry & Sibling-Safe Dedup": {
+      "main": [
+        [
+          {
+            "node": "New Enquiry & Consent?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Enquiry Error (Masked)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Enquiry Status": {
+      "main": [
+        [
+          {
+            "node": "Respond Status Update",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Enquiry Error (Masked)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Enquiry & Consent?": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Acknowledgement",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Enquiry to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp Acknowledgement": {
+      "main": [
+        [
+          {
+            "node": "Sync Enquiry to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Enquiry to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Enquiry to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Respond Enquiry Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Enquiry Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Pending Follow-Ups": {
+      "main": [
+        [
+          {
+            "node": "Split Pending Follow-Ups",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Pending Follow-Ups": {
+      "main": [
+        [
+          {
+            "node": "Has Follow-Ups?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Follow-Ups?": {
+      "main": [
+        [
+          {
+            "node": "Mark Follow-Up Reminded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Follow-Up Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Follow-Up Reminded": {
+      "main": [
+        [
+          {
+            "node": "Respond Follow-Up Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Enquiry Error (Masked)": {
+      "main": [
+        [
+          {
+            "node": "Respond Error (422)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook GenieCampus Enquiry": {
+      "main": [
+        [
+          {
+            "node": "Forward GenieCampus Enquiry Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forward GenieCampus Enquiry Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond GenieCampus Enquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "pinData": {},
+  "versionId": "01b00000-0000-4000-8000-000000000001"
+}

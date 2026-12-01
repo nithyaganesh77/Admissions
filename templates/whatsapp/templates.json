@@ -1,0 +1,63 @@
+{
+  "provider": "WhatsApp Business Cloud API (Meta Graph API v21.0)",
+  "consent_policy": "All templates require explicit whatsapp_consent=true stored on the enquiry/student record.",
+  "templates": [
+    {
+      "name": "enquiry_acknowledgement",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "Namaste {{1}}, thank you for enquiring at Intellekt Academy for {{2}} (Class {{3}}, {{4}}). Our admissions counselor will reach out shortly.",
+      "variables": ["parent_name", "student_name", "class_grade", "board"]
+    },
+    {
+      "name": "admission_welcome_kit",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "Welcome to Intellekt Academy! {{1}}, {{2}}'s admission is confirmed. IA Number: {{3}} | Batch: Class {{4}} ({{5}}). Class timings: Mon-Sat 4:00 PM - 7:00 PM. Please follow notebook color-coding guidelines and device policy shared in orientation.",
+      "variables": ["parent_name", "student_name", "ia_number", "class_grade", "board"]
+    },
+    {
+      "name": "app_activation_and_group_invite",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "GenieCampus Setup for {{1}}:\n1. Install official app: {{2}}\n2. Activate your account (expires in 24h): {{3}}\n3. Join your official Class/Board WhatsApp group: {{4}}",
+      "variables": ["ia_number", "app_https_url", "expiring_activation_url", "group_invite_link"]
+    },
+    {
+      "name": "official_fee_receipt",
+      "category": "UTILITY",
+      "language": "en",
+      "header_type": "DOCUMENT",
+      "body": "Dear {{1}}, attached is the official fee receipt for {{2}}. Amount Paid: INR {{3}} | Remaining Balance: INR {{4}}.",
+      "variables": ["parent_name", "ia_number", "paid_amount", "balance_fee"]
+    },
+    {
+      "name": "fee_installment_reminder_before_due",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "Gentle Reminder from Intellekt Academy: Dear {{1}}, the next fee installment for {{2}} ({{3}}) of INR {{4}} is due on {{5}}.",
+      "variables": ["parent_name", "student_name", "ia_number", "balance_fee", "next_due_date"]
+    },
+    {
+      "name": "fee_installment_reminder_on_due",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "Fee Due Today: Dear {{1}}, the installment for {{2}} ({{3}}) of INR {{4}} is due today ({{5}}). Please ignore if already paid.",
+      "variables": ["parent_name", "student_name", "ia_number", "balance_fee", "next_due_date"]
+    },
+    {
+      "name": "fee_installment_reminder_overdue",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "Overdue Fee Notice: Dear {{1}}, an outstanding balance of INR {{4}} for {{2}} ({{3}}) was due on {{5}}. Kindly complete payment at the earliest.",
+      "variables": ["parent_name", "student_name", "ia_number", "balance_fee", "next_due_date"]
+    },
+    {
+      "name": "admin_workflow_alert",
+      "category": "UTILITY",
+      "language": "en",
+      "body": "ALERT: Workflow {{1}} failed (Exec ID: {{2}}). Summary: {{3}}",
+      "variables": ["workflow_name", "execution_id", "masked_error"]
+    }
+  ]
+}

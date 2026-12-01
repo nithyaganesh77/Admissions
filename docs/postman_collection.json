@@ -1,0 +1,58 @@
+{
+  "info": {
+    "name": "Intellekt Academy - Consolidated 2-Workflow API & Webhooks",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8000" },
+    { "key": "n8nUrl", "value": "http://localhost:5679" },
+    { "key": "apiKey", "value": "dev-backend-api-key-change-me" }
+  ],
+  "item": [
+    { "name": "Backend Health Check", "request": { "method": "GET", "url": "{{baseUrl}}/health" } },
+    {
+      "name": "Workflow 1 - Walk-In Enquiry Webhook",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{n8nUrl}}/webhook/enquiry-walkin",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"student_name\": \"Test Student\",\n  \"parent_name\": \"Test Parent\",\n  \"parent_phone\": \"9876543210\",\n  \"class_grade\": \"10\",\n  \"board\": \"CBSE\",\n  \"subjects\": [\"Mathematics\", \"Science\"],\n  \"enquiry_source\": \"walk_in\",\n  \"whatsapp_consent\": true\n}"
+        }
+      }
+    },
+    {
+      "name": "Workflow 1 - Follow-Up Run Webhook",
+      "request": { "method": "POST", "url": "{{n8nUrl}}/webhook/followup-run" }
+    },
+    {
+      "name": "Workflow 2 - Admission Confirmed & First Payment",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{n8nUrl}}/webhook/admission-confirmed",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"admission_status\": \"Converted\",\n  \"payment_verified\": true,\n  \"student_name\": \"Test Student\",\n  \"parent_name\": \"Test Parent\",\n  \"parent_phone\": \"9876543210\",\n  \"class_grade\": \"10\",\n  \"board\": \"CBSE\",\n  \"subjects\": [\"Mathematics\", \"Science\"],\n  \"whatsapp_consent\": true,\n  \"agreed_fee\": 30000,\n  \"paid_amount\": 10000,\n  \"total_terms\": 3,\n  \"next_due_date\": \"2026-12-15\",\n  \"transaction_ref\": \"TXN-POSTMAN-001\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Workflow 2 - Subsequent Installment",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{n8nUrl}}/webhook/installment-payment",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"ia_number\": \"IA-2026-0001\",\n  \"payment_verified\": true,\n  \"amount\": 10000,\n  \"transaction_ref\": \"TXN-POSTMAN-002\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Workflow 2 - Fee Reminders Run",
+      "request": { "method": "POST", "url": "{{n8nUrl}}/webhook/fee-reminders-run" }
+    }
+  ]
+}
