@@ -58,14 +58,22 @@ class DocuMindClient:
 
     async def create_receipt(self, payload: dict) -> dict:
         mode = self.settings.documind_mode
-        ia_number = payload["ia_number"]
-        tx_ref = payload.get("transaction_ref", "TX1")
+        ia_number = payload.get("ia_number") or payload.get("roll_number") or ""
+        roll_number = payload.get("roll_number") or ia_number
+        auto_event_id = payload.get("automation_event_id")
+        tx_ref = payload.get("transaction_ref") or payload.get("transaction_reference")
+        idemp_key = str(payload.get("idempotency_key") or auto_event_id or tx_ref or "TX1")
+
+        raw_doc_type = str(payload.get("document_type") or "").strip()
+        if not raw_doc_type:
+            raw_doc_type = "PAYMENT_ACKNOWLEDGEMENT" if auto_event_id and not tx_ref else "FEE_RECEIPT"
 
         if mode == "billing_queue":
             return {
                 "mode": "billing_queue",
                 "provider": "documind_ai",
                 "queued": True,
+                "document_type": raw_doc_type,
                 "document_id": None,
                 "receipt_number": None,
                 "invoice_number": None,
@@ -74,47 +82,66 @@ class DocuMindClient:
             }
 
         if mode == "mock":
-            short_ref = tx_ref[-4:] if len(tx_ref) >= 4 else tx_ref
-            receipt_no = f"DM-TEST-{ia_number.replace('IA-', '')}-{short_ref}"
+            short_ref = idemp_key[-4:] if len(idemp_key) >= 4 else idemp_key
+            prefix = "DM-ACK" if raw_doc_type == "PAYMENT_ACKNOWLEDGEMENT" else "DM-TEST"
+            receipt_no = f"{prefix}-{ia_number.replace('IA-', '')}-{short_ref}"
             pdf_url = f"/api/v1/receipts/{ia_number}/mock-pdf"
             return {
                 "mode": "mock",
                 "provider": "documind_ai",
                 "queued": False,
+                "document_type": raw_doc_type,
                 "document_id": f"mock-{ia_number}-{short_ref}",
                 "receipt_number": receipt_no,
                 "invoice_number": receipt_no,
                 "receipt_pdf_url": pdf_url,
                 "invoice_pdf_url": pdf_url,
                 "ia_number": ia_number,
-                "amount_paid": payload["amount_paid"],
+                "roll_number": roll_number,
+                "automation_event_id": auto_event_id,
+                "amount_paid": payload.get("newly_detected_payment_amount") or payload.get("amount_paid"),
             }
 
         # remote_test or live -> call actual hosted DocuMind AI backend (never silent local mock!)
         documind_payload = {
             "academy_name": "Intellekt Academy",
             "student_name": payload["student_name"],
-            "parent_name": payload["customer_name"],
+            "parent_name": payload.get("customer_name") or payload.get("parent_name"),
             "ia_admission_number": ia_number,
-            "class_board": payload["class_board"],
+            "roll_number": roll_number,
+            "class_board": payload.get("class_board"),
+            "board": payload.get("board"),
+            "class": payload.get("class") or payload.get("student_class"),
+            "subjects": payload.get("subjects"),
+            "academic_year": payload.get("academic_year"),
             "total_agreed_fee": float(payload["agreed_fee"]),
-            "payment_amount": float(payload["amount_paid"]),
-            "total_paid_amount": float(payload["total_paid_amount"]),
-            "remaining_balance": float(payload["balance_fee"]),
-            "payment_method": payload.get("payment_method", "UPI"),
+            "previously_paid_amount": (
+                float(payload["previously_paid_amount"])
+                if payload.get("previously_paid_amount") is not None
+                else None
+            ),
+            "payment_amount": float(payload.get("newly_detected_payment_amount") or payload["amount_paid"]),
+            "total_paid_amount": float(payload.get("cumulative_paid_amount") or payload["total_paid_amount"]),
+            "remaining_balance": float(payload.get("pending_balance") if payload.get("pending_balance") is not None else payload["balance_fee"]),
+            "payment_method": payload.get("payment_method"),
             "transaction_reference": tx_ref,
-            "installment_number": int(payload.get("installment_number", 1)),
-            "payment_date": payload["payment_date"],
+            "automation_event_id": auto_event_id,
+            "installment_number": payload.get("installment_number"),
+            "payment_date": payload.get("payment_date"),
+            "payment_detection_timestamp": payload.get("payment_detection_timestamp"),
             "next_payment_due_date": payload.get("next_due_date"),
-            "document_type": "FEE_RECEIPT",
+            "verification_status": payload.get("verification_status"),
+            "document_type": raw_doc_type,
             "mock_mode": True if mode == "remote_test" else bool(self.settings.documind_academy_mock_mode),
         }
+        # Strip explicit None values cleanly so schema defaults/optional handling applies
+        documind_payload = {k: v for k, v in documind_payload.items() if v is not None}
 
         resp = await self._request_with_retry(
             "POST",
             "/api/v1/integrations/academy/payments",
             json_body=documind_payload,
-            idempotency_key=tx_ref,
+            idempotency_key=idemp_key,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -128,16 +155,20 @@ class DocuMindClient:
             "queued": False,
             "duplicate": data.get("duplicate", False),
             "mock_mode": data.get("mock_mode", True),
+            "document_type": data.get("document_type", raw_doc_type),
             "document_id": doc_id,
             "receipt_number": rec_no,
             "invoice_number": rec_no,
             "receipt_pdf_url": proxy_pdf_url,
             "invoice_pdf_url": proxy_pdf_url,
             "remote_pdf_url": data.get("pdf_download_url"),
+            "automation_event_id": data.get("automation_event_id"),
+            "previously_paid_amount": data.get("previously_paid_amount"),
             "amount_paid": data.get("amount_paid"),
             "total_paid": data.get("total_paid"),
             "remaining_balance": data.get("remaining_balance"),
             "installment_number": data.get("installment_number"),
+            "verification_status": data.get("verification_status"),
             "created_at": data.get("created_at"),
         }
 

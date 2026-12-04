@@ -167,3 +167,166 @@ def test_whatsapp_consent_and_group_directory_rules():
     assert len(groups) >= 1
     assert "is_active" in groups[0]
     assert "group_name" in groups[0]
+
+
+def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
+    """
+    End-to-end verification of Intellekt Academy fees-only workflow against hosted DocuMind AI:
+    - Queries ONLY public.students JOIN public.fees (never fee_payments).
+    - Emits initial and subsequent PAYMENT_ACKNOWLEDGEMENT documents via hosted DocuMind API (mock_mode=true).
+    - Verifies PDF download through Intellekt Academy authenticated proxy endpoint.
+    - Leaves existing DB rows and sync baselines intact.
+    """
+    import asyncio
+    from services.payment_first_sync_service import sync_confirmed_payments
+
+    test_fee_id = 99887766
+    test_roll = f"IA-PR-FEE-{uuid.uuid4().hex[:6].upper()}"
+    test_phone = f"98{str(uuid.uuid4().int)[:8]}"
+    executed_queries = []
+    current_paid_state = {"fee_paid": 10000}
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            executed_queries.append(sql)
+            assert "fee_payments" not in sql.lower(), f"Forbidden query referenced fee_payments: {sql}"
+            if "FROM public.students" in sql:
+                self._rows = [(
+                    test_fee_id,
+                    test_roll,
+                    30000,
+                    current_paid_state["fee_paid"],
+                    date.today() + timedelta(days=30),
+                    "Riya Sharma",
+                    "10",
+                    "CBSE",
+                    test_phone,
+                    "Suresh Sharma",
+                    None,
+                    "26-27",
+                    2026,
+                    2027,
+                )]
+            elif "FROM public.student_subjects" in sql:
+                self._rows = [("Mathematics",), ("Physics",)]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return self._rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _StubContacts:
+        async def sync_contact(self, **kwargs):
+            return {"status": "stubbed", "name": kwargs.get("name")}
+
+    class _StubWhatsApp:
+        async def send_template_message(self, **kwargs):
+            return {"status": "disabled", "mock": True}
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
+    monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", test_roll)
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT baseline_max_fee_id, last_synced_fee_id FROM payment_first_sync_state WHERE id = 1")
+            orig_sync_state = cur.fetchone()
+
+    try:
+        # 1. Initial fee_paid increase (0 -> 10,000 of 30,000) -> PAYMENT_ACKNOWLEDGEMENT #1
+        res1 = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                contacts_client=_StubContacts(),
+                whatsapp_client=_StubWhatsApp(),
+            )
+        )
+        assert res1["new_payments"] == 1
+        item1 = res1["results"][0]
+        rec_no_1 = item1["receipt_no"]
+        assert rec_no_1 and rec_no_1.startswith("MOCK-ACK-")
+
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT documind_document_id, documind_receipt_no FROM students WHERE ia_number = %s LIMIT 1",
+                    (test_roll,),
+                )
+                stu_row = cur.fetchone()
+        doc_id_1 = stu_row["documind_document_id"]
+        assert doc_id_1
+
+        # Verify PDF download through Intellekt Academy authenticated proxy
+        pdf1 = client.get(f"/api/v1/receipts/documents/{doc_id_1}/pdf", headers=_admin_hdr())
+        assert pdf1.status_code == 200 and pdf1.content.startswith(b"%PDF-")
+
+        # 2. Unchanged fee_paid poll -> zero duplicate documents
+        res_dup = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                contacts_client=_StubContacts(),
+                whatsapp_client=_StubWhatsApp(),
+            )
+        )
+        assert res_dup["new_payments"] == 0
+        assert res_dup["unchanged_fees"] >= 1
+
+        # 3. Subsequent cumulative fee_paid increase (10,000 -> 30,000) -> PAYMENT_ACKNOWLEDGEMENT #2
+        current_paid_state["fee_paid"] = 30000
+        res2 = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                contacts_client=_StubContacts(),
+                whatsapp_client=_StubWhatsApp(),
+            )
+        )
+        assert res2["new_payments"] == 1
+        item2 = res2["results"][0]
+        assert item2["receipt_no"].startswith("MOCK-ACK-")
+        assert item2["receipt_no"] != rec_no_1
+
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT documind_document_id FROM payments WHERE documind_receipt_no = %s LIMIT 1",
+                    (item2["receipt_no"],),
+                )
+                pay_row_2 = cur.fetchone()
+        doc_id_2 = pay_row_2["documind_document_id"]
+        assert doc_id_2 and doc_id_2 != doc_id_1
+        pdf2 = client.get(f"/api/v1/receipts/documents/{doc_id_2}/pdf", headers=_admin_hdr())
+        assert pdf2.status_code == 200 and pdf2.content.startswith(b"%PDF-")
+        assert len(executed_queries) >= 2
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM payment_first_fee_seen WHERE remote_fee_id = %s", (test_fee_id,))
+                cur.execute("DELETE FROM billing_queue WHERE ia_number = %s", (test_roll,))
+                cur.execute("DELETE FROM payments WHERE ia_number = %s", (test_roll,))
+                cur.execute("DELETE FROM automation_logs WHERE ia_number = %s", (test_roll,))
+                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (test_roll,))
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (test_roll,))
+                if orig_sync_state:
+                    cur.execute(
+                        "UPDATE payment_first_sync_state SET baseline_max_fee_id = %s, last_synced_fee_id = %s WHERE id = 1",
+                        (orig_sync_state["baseline_max_fee_id"], orig_sync_state["last_synced_fee_id"]),
+                    )
