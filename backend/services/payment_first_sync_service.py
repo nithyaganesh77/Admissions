@@ -846,6 +846,8 @@ async def retry_failed_google_contacts(
         ia_num = row["ia_number"]
         if test_only and allowed_rolls is not None and ia_num not in allowed_rolls:
             continue
+        if (not test_only) and (not get_settings().google_contacts_production_enabled):
+            continue
         if is_historical_student(ia_num):
             continue
         with get_db_conn() as conn:
@@ -877,6 +879,7 @@ async def _complete_post_receipt_onboarding(
     if is_historical_student(student_row.get("ia_number")):
         return "Not Applicable (Historical)", "skipped_historical_student"
 
+    settings = get_settings()
     gc = contacts_client or GoogleContactsClient()
     wa = whatsapp_client or WhatsAppClient()
     class_grade = str(student_row.get("class_grade") or "10").strip()
@@ -909,6 +912,8 @@ async def _complete_post_receipt_onboarding(
 
     if already_saved_contact:
         contact_status = "Skipped (Already Synced)"
+    elif (not settings.geniecampus_payment_test_only) and (not settings.google_contacts_production_enabled) and (contacts_client is None):
+        contact_status = "Held (Stage 3 Approval Pending)"
     else:
         try:
             c_res = await gc.sync_contact(

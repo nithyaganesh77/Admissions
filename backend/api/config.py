@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     documind_api_base_url: str = "https://automation-website-pyp9.onrender.com"
     documind_academy_api_key: str = ""
     documind_academy_mock_mode: bool = True
+    documind_production_ack_enabled: bool = False
 
     google_sheets_mode: str = "mock"
     google_sheets_spreadsheet_id: str = ""
@@ -72,6 +73,7 @@ class Settings(BaseSettings):
     google_apps_script_url: str = ""
     google_apps_script_secret: str = ""
     google_contacts_mode: str = "mock"
+    google_contacts_production_enabled: bool = False
     google_contacts_token: str = ""
     google_contacts_client_id: str = ""
     google_contacts_client_secret: str = ""
