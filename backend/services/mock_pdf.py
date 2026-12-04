@@ -16,8 +16,8 @@ def generate_mock_invoice_pdf(
     payment_date: str,
 ) -> bytes:
     lines = [
-        "INTELLEKT ACADEMY - DOCUMIND AI RECEIPT",
-        "DEMO - NOT AN OFFICIAL RECEIPT",
+        "INTELLEKT ACADEMY - MOCK / TEST RECEIPT",
+        "MOCK / TEST ONLY - NOT AN OFFICIAL RECEIPT",
         "--------------------------------------------------",
         f"Receipt Number : {invoice_number}",
         f"Admission ID   : {ia_number}",

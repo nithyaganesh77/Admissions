@@ -519,7 +519,7 @@ async def proxy_documind_pdf(document_id: str):
 @ui_router.get("/receipts/{ia_number}/mock-pdf")
 @ui_router.get("/invoices/{ia_number}/mock-pdf")
 async def download_mock_invoice_pdf(ia_number: str):
-    """Return a valid downloadable DocuMind AI mock receipt PDF for demonstration."""
+    """Return a clearly marked mock receipt PDF only when a receipt number exists."""
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (ia_number,))
@@ -527,8 +527,15 @@ async def download_mock_invoice_pdf(ia_number: str):
             if not stu:
                 raise HTTPException(status_code=404, detail="Student not found")
 
+    receipt_no = stu.get("documind_receipt_no") or stu.get("gimbooks_invoice_no")
+    if not receipt_no:
+        raise HTTPException(
+            status_code=409,
+            detail="Payment recorded — receipt pending verification. No receipt generated yet.",
+        )
+
     pdf_bytes = generate_mock_invoice_pdf(
-        invoice_number=stu.get("documind_receipt_no") or stu.get("gimbooks_invoice_no") or f"DM-DEMO-{ia_number}",
+        invoice_number=receipt_no,
         ia_number=ia_number,
         student_name=stu["student_name"],
         parent_name=stu["parent_name"],
@@ -540,7 +547,10 @@ async def download_mock_invoice_pdf(ia_number: str):
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{ia_number}_mock_invoice.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{ia_number}_MOCK_NOT_OFFICIAL.pdf"',
+            "X-Mock-Receipt": "true",
+        },
     )
 
 
