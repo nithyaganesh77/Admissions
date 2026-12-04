@@ -40,6 +40,8 @@ export interface StudentRow {
   due_status?: string;
   payment_status_label?: string;
   is_test_record?: boolean;
+  is_historical_student?: boolean;
+  eligibility_label?: string;
   updated_at?: string;
 }
 

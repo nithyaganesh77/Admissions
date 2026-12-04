@@ -79,6 +79,118 @@ def get_payment_sync_state() -> dict[str, Any]:
         "synced_count": 0,
         "baseline_max_fee_id": 191,
         "last_synced_fee_id": 191,
+        "historical_baseline_captured": False,
+        "historical_baseline_count": 0,
+        "production_activation_at": None,
+    }
+
+
+def is_historical_student(roll_no: str | None) -> bool:
+    """
+    Return True if roll_no is classified as a historical student (in historical_student_baseline
+    or students.is_historical = TRUE). Fail closed (True) if roll_no is empty.
+    """
+    clean = str(roll_no or "").strip()
+    if not clean:
+        return True
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1 FROM historical_student_baseline WHERE roll_no = %s
+                    UNION ALL
+                    SELECT 1 FROM students WHERE ia_number = %s AND is_historical = TRUE
+                    LIMIT 1
+                    """,
+                    (clean, clean),
+                )
+                return cur.fetchone() is not None
+    except Exception:
+        return True
+
+
+def get_historical_baseline_entry(roll_no: str) -> dict[str, Any] | None:
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT roll_no, remote_fee_id, baseline_fee_paid::float AS baseline_fee_paid, baseline_total_fee::float AS baseline_total_fee, captured_at FROM historical_student_baseline WHERE roll_no = %s LIMIT 1",
+                (roll_no,),
+            )
+            return cur.fetchone()
+
+
+def capture_historical_baseline(conn_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+    """
+    Capture a durable read-only baseline of all existing Railway students and their current
+    fee_paid amounts so no historical student ever triggers automatic Google Contact creation,
+    WhatsApp group invitations, or pre-activation document generation.
+    """
+    factory = conn_factory or _open_railway_readonly_conn
+    with factory() as rconn:
+        with rconn.cursor() as rcur:
+            rcur.execute(
+                """
+                SELECT s.roll_no, f.id AS fee_id, COALESCE(f.fee_paid, 0) AS fee_paid, COALESCE(f.total_fee, 0) AS total_fee
+                FROM public.students s
+                LEFT JOIN public.fees f ON f.roll_no = s.roll_no
+                ORDER BY s.roll_no ASC
+                """
+            )
+            rows = rcur.fetchall()
+
+    inserted = 0
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            for r_no, f_id, f_paid, f_tot in rows:
+                cur.execute(
+                    """
+                    INSERT INTO historical_student_baseline (roll_no, remote_fee_id, baseline_fee_paid, baseline_total_fee)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (roll_no) DO NOTHING
+                    RETURNING roll_no
+                    """,
+                    (str(r_no), int(f_id) if f_id is not None else None, float(f_paid or 0), float(f_tot or 0)),
+                )
+                if cur.fetchone():
+                    inserted += 1
+                cur.execute(
+                    """
+                    UPDATE students
+                    SET is_historical = TRUE,
+                        historical_classified_at = COALESCE(historical_classified_at, NOW())
+                    WHERE ia_number = %s AND is_historical = FALSE
+                    """,
+                    (str(r_no),),
+                )
+                if f_id is not None and float(f_paid or 0) > 0:
+                    cur.execute(
+                        """
+                        INSERT INTO payment_first_fee_seen (
+                            remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee,
+                            last_delta, receipt_verification_status, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 0, 'Historical Baseline (Protected)', NOW())
+                        ON CONFLICT (remote_fee_id) DO NOTHING
+                        """,
+                        (int(f_id), str(r_no), int(f_paid or 0), int(f_paid or 0), int(f_tot or 0)),
+                    )
+            cur.execute("SELECT COUNT(*) AS cnt FROM historical_student_baseline")
+            total_hist = int(cur.fetchone()["cnt"])
+            cur.execute(
+                """
+                UPDATE payment_first_sync_state
+                SET historical_baseline_captured = TRUE,
+                    historical_baseline_count = %s,
+                    production_activation_at = COALESCE(production_activation_at, NOW())
+                WHERE id = 1
+                """,
+                (total_hist,),
+            )
+    return {
+        "status": "baseline_captured",
+        "newly_captured": inserted,
+        "total_historical_students": total_hist,
     }
 
 
@@ -342,6 +454,28 @@ async def sync_confirmed_payments(
             seen_fee
             and seen_fee.get("receipt_verification_status") == "Payment recorded — receipt pending verification"
         )
+        historical = is_historical_student(str(r_no))
+        hist_entry = get_historical_baseline_entry(str(r_no)) if historical else None
+        hist_baseline_paid = int(hist_entry["baseline_fee_paid"]) if hist_entry else 0
+
+        # Strict Historical Record Protection: never run first-payment onboarding or issue
+        # documents for previously recorded historical balances (even if seen_fee was missing or fee_id changed).
+        if historical and seen_fee is None and curr_paid <= hist_baseline_paid:
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO payment_first_fee_seen (
+                            remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee,
+                            last_delta, receipt_verification_status, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 0, 'Historical Baseline (Protected)', NOW())
+                        ON CONFLICT (remote_fee_id) DO NOTHING
+                        """,
+                        (fid, r_no, curr_paid, curr_paid, tot_fee_int),
+                    )
+            unchanged_fees += 1
+            continue
 
         # Case: Decreased fee_paid -> flag for manual verification
         if curr_paid < prev_paid:
@@ -678,14 +812,14 @@ async def retry_failed_google_contacts(
     test_only: bool = True,
     allowed_rolls: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Automatically retry failed Google Contact syncs for students whose DocuMind document already succeeded."""
+    """Automatically retry failed Google Contact syncs ONLY for eligible non-historical students (with retry limit & backoff)."""
     gc = contacts_client or GoogleContactsClient()
     retried: list[dict[str, Any]] = []
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT s.ia_number, gc.phone, gc.contact_name
+                SELECT s.ia_number, gc.phone, gc.contact_name, s.contact_retry_count
                 FROM google_contacts_sync gc
                 JOIN students s
                   ON RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
@@ -693,6 +827,15 @@ async def retry_failed_google_contacts(
                 WHERE gc.sync_status = 'Failed'
                   AND s.documind_receipt_no IS NOT NULL
                   AND s.demo_run_id IS NULL
+                  AND s.is_historical = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number
+                  )
+                  AND s.contact_retry_count < 5
+                  AND (
+                      s.contact_last_retry_at IS NULL
+                      OR s.contact_last_retry_at <= NOW() - (INTERVAL '1 minute' * POWER(2, LEAST(s.contact_retry_count, 4)))
+                  )
                 ORDER BY gc.synced_at ASC
                 LIMIT 10
                 """
@@ -703,6 +846,14 @@ async def retry_failed_google_contacts(
         ia_num = row["ia_number"]
         if test_only and allowed_rolls is not None and ia_num not in allowed_rolls:
             continue
+        if is_historical_student(ia_num):
+            continue
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE students SET contact_retry_count = contact_retry_count + 1, contact_last_retry_at = NOW() WHERE ia_number = %s",
+                    (ia_num,),
+                )
         try:
             res = await gc.sync_contact(name=row["contact_name"], raw_phone=row["phone"])
             retried.append({"ia_number": ia_num, "status": res.get("status"), "resource_name": res.get("resource_name")})
@@ -722,6 +873,10 @@ async def _complete_post_receipt_onboarding(
     contacts_client: GoogleContactsClient | None = None,
     whatsapp_client: WhatsAppClient | None = None,
 ) -> tuple[str, str]:
+    # Strict Historical Record Protection: never create Google Contacts or send WhatsApp group invites for historical students.
+    if is_historical_student(student_row.get("ia_number")):
+        return "Not Applicable (Historical)", "skipped_historical_student"
+
     gc = contacts_client or GoogleContactsClient()
     wa = whatsapp_client or WhatsAppClient()
     class_grade = str(student_row.get("class_grade") or "10").strip()
@@ -786,6 +941,9 @@ async def _complete_post_receipt_onboarding(
 
     wa_status = "skipped_subsequent_payment"
     if is_first_payment:
+        from integrations.google_contacts import _derive_subject_code, _short_year
+        subj_code = _derive_subject_code(subjects) or "All"
+        resolved_batch = str(batch or (f"{_short_year(year_from)}-{_short_year(year_to)}" if year_from and year_to else "")).strip()
         group_key = f"{class_grade}|{board}".lower()
         with get_db_conn() as conn:
             with conn.cursor() as cur:
@@ -795,14 +953,23 @@ async def _complete_post_receipt_onboarding(
                 )
                 already_invited = cur.fetchone() is not None
                 cur.execute(
-                    "SELECT group_invite_link FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) AND active = TRUE LIMIT 1",
-                    (class_grade, board),
+                    """
+                    SELECT group_invite_link FROM group_directory
+                    WHERE LOWER(class_grade) = LOWER(%s)
+                      AND LOWER(board) = LOWER(%s)
+                      AND is_active = TRUE
+                      AND (LOWER(COALESCE(subject, 'All')) IN (LOWER(%s), 'all'))
+                      AND (%s = '' OR LOWER(COALESCE(batch, %s)) = LOWER(%s))
+                    ORDER BY CASE WHEN LOWER(COALESCE(subject, 'All')) = LOWER(%s) THEN 0 ELSE 1 END
+                    LIMIT 1
+                    """,
+                    (class_grade, board, subj_code, resolved_batch, resolved_batch, resolved_batch, subj_code),
                 )
                 grp_row = cur.fetchone()
         if already_invited:
             wa_status = "skipped_already_invited"
         elif not grp_row or not grp_row.get("group_invite_link"):
-            wa_status = "skipped_no_group_link"
+            wa_status = "pending_group_configuration"
         else:
             wa_resp = await wa.send_template_message(
                 to_phone=student_row["parent_phone"],
@@ -852,6 +1019,8 @@ async def resume_post_receipt_onboarding(
             seen = cur.fetchone()
             if not seen or seen.get("contact_sync_status") != "Held (Receipt Pending)":
                 return {"status": "not_held"}
+            if is_historical_student(seen["ia_number"]):
+                return {"status": "blocked_historical_student"}
             cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (seen["ia_number"],))
             student_row = cur.fetchone()
     if not student_row:

@@ -188,7 +188,16 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                     className="hover:bg-indigo-50/40 cursor-pointer transition-colors"
                   >
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-indigo-700 whitespace-nowrap">
-                      {s.ia_number}
+                      <div>{s.ia_number}</div>
+                      <span
+                        className={`mt-1 inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                          s.is_historical_student
+                            ? 'bg-slate-100 text-slate-600'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        }`}
+                      >
+                        {s.eligibility_label || (s.is_historical_student ? 'Historical Student' : 'New Eligible Admission')}
+                      </span>
                     </td>
                     <td className="px-4 py-3">
                       <div className="font-semibold text-slate-900">{s.student_name}</div>

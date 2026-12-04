@@ -10,6 +10,8 @@ interface SettingsProps {
 export default function Settings({ user }: SettingsProps) {
   const [integrations, setIntegrations] = useState<any[]>([]);
   const [failedLogs, setFailedLogs] = useState<any[]>([]);
+  const [historicalProt, setHistoricalProt] = useState<any>(null);
+  const [approvalStatus, setApprovalStatus] = useState<any>(null);
   const [testMode, setTestMode] = useState(true);
   const [groups, setGroups] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -34,6 +36,8 @@ export default function Settings({ user }: SettingsProps) {
       ]);
       setIntegrations(intRes.integrations || []);
       setFailedLogs(intRes.failed_logs || []);
+      setHistoricalProt(intRes.historical_protection || null);
+      setApprovalStatus(intRes.approval_status || null);
       setTestMode(Boolean(intRes.test_mode));
       setGroups(grpRes.groups || []);
     } catch (err: any) {
@@ -128,6 +132,35 @@ export default function Settings({ user }: SettingsProps) {
       {error && (
         <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-700">{error}</div>
       )}
+
+      {/* Historical Protection & Approval Status */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-1.5">
+          <div className="text-sm font-semibold text-slate-900">Production Activation Baseline & Historical Protection</div>
+          <div className="text-xs text-emerald-700 font-semibold">
+            {historicalProt?.baseline_captured
+              ? `Active — ${historicalProt.baseline_count} historical students protected`
+              : 'Historical protection active (baseline pending capture)'}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Activation Timestamp: {historicalProt?.production_activation_at ? formatIST(historicalProt.production_activation_at) : 'Pending production activation'}
+          </div>
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-1.5">
+          <div className="text-sm font-semibold text-slate-900">Academy Approval & Safety Status</div>
+          <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.documind_production_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+              DocuMind Live: {approvalStatus?.documind_production_approved ? 'Approved' : 'Mock/Pending'}
+            </span>
+            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.google_contacts_real_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+              Real Contacts: {approvalStatus?.google_contacts_real_approved ? 'Enabled' : 'Test-Only'}
+            </span>
+            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.whatsapp_sending_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+              WhatsApp Send: {approvalStatus?.whatsapp_sending_approved ? 'Enabled' : 'Disabled'}
+            </span>
+          </div>
+        </div>
+      </div>
 
       {/* Integration Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

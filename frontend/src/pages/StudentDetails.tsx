@@ -91,6 +91,15 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
             </span>
             <span
               className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
+                s.is_historical_student
+                  ? 'bg-slate-100 text-slate-700'
+                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+              }`}
+            >
+              {s.eligibility_label || (s.is_historical_student ? 'Historical Student' : 'New Eligible Admission')}
+            </span>
+            <span
+              className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
                 s.balance_fee <= 0
                   ? 'bg-emerald-100 text-emerald-700'
                   : 'bg-amber-100 text-amber-800'
@@ -186,10 +195,10 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
             Google Contact Sync
           </div>
           <div className="text-xs text-slate-800 font-medium">
-            {contactSync?.contact_display_name || 'Pending receipt completion'}
+            {contactSync?.contact_display_name || (s.is_historical_student ? 'Not Applicable (Historical)' : 'Contact Pending')}
           </div>
           <div className="text-[11px] text-slate-500">
-            Status: {contactSync?.sync_status || 'pending'}
+            Status: {contactSync?.sync_status || (s.is_historical_student ? 'Not Applicable (Historical)' : 'Contact Pending')}
           </div>
         </div>
 

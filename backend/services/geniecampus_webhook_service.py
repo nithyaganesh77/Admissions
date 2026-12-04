@@ -293,6 +293,9 @@ async def process_geniecampus_webhook_event(
             out_of_order_held = not admission_confirmed
 
             if not existing_student:
+                from services.payment_first_sync_service import is_historical_student
+                if is_historical_student(ia_number):
+                    raise ValueError(f"Blocked by historical student protection: cannot onboard historical student {ia_number}")
                 adm_res = confirm_admission_and_first_payment({
                     "ia_number": ia_number,
                     "student_name": data.get("student_name") or "Student",
@@ -482,7 +485,10 @@ async def process_geniecampus_webhook_event(
                     )
                     grp_row = cur.fetchone()
 
-            if existing_invite and existing_invite["status"] == "sent":
+            from services.payment_first_sync_service import is_historical_student
+            if is_historical_student(ia_number):
+                wa_res = {"status": "skipped", "reason": "blocked_historical_student"}
+            elif existing_invite and existing_invite["status"] == "sent":
                 wa_res = {"status": "skipped_already_invited", "group_key": group_key}
             elif out_of_order_held:
                 wa_res = {"status": "held_awaiting_admission_confirmation"}

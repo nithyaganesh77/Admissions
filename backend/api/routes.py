@@ -303,6 +303,34 @@ async def verify_admission_webhook_sig(
 
 @router.post("/admissions/confirm", dependencies=[Depends(require_api_key), Depends(verify_admission_webhook_sig)])
 async def confirm_admission(body: AdmissionConfirmIn):
+    from services.payment_first_sync_service import is_historical_student
+    ia_num = getattr(body, "ia_number", None)
+    if ia_num and is_historical_student(ia_num):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot run first-payment onboarding for historical student.",
+        )
+    if getattr(body, "parent_phone", None):
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT s.ia_number FROM students s
+                    WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                      AND (
+                          s.is_historical = TRUE
+                          OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
+                      )
+                    LIMIT 1
+                    """,
+                    (body.parent_phone,),
+                )
+                if cur.fetchone():
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Blocked by historical student protection: phone belongs to a historical student.",
+                    )
 
     try:
         result = confirm_admission_and_first_payment(body.model_dump())
@@ -500,6 +528,12 @@ async def sync_to_sheets(body: SheetsSyncIn):
 # --- WhatsApp Messaging ---
 @router.post("/whatsapp/send", dependencies=[Depends(require_api_key)])
 async def send_whatsapp(body: WhatsAppSendIn):
+    from services.payment_first_sync_service import is_historical_student
+    if body.ia_number and is_historical_student(body.ia_number):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot send group invitations to historical students.",
+        )
     settings = get_settings()
     if body.simulate_failure and settings.test_mode:
         raise HTTPException(status_code=502, detail="Simulated WhatsApp Cloud API failure (TEST_MODE)")
@@ -1045,11 +1079,40 @@ class ContactSyncIn(BaseModel):
     name: str
     phone: str
     enquiry_id: Optional[str] = None
+    ia_number: Optional[str] = None
 
 
 @router.post("/contacts/sync", dependencies=[Depends(require_api_key_or_user)])
 async def sync_contact_to_google_contacts(body: ContactSyncIn):
     from integrations.google_contacts import GoogleContactsClient
+    from services.payment_first_sync_service import is_historical_student
+
+    check_id = body.ia_number or body.enquiry_id
+    if check_id and is_historical_student(check_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot create/modify Google Contacts for historical students.",
+        )
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.ia_number FROM students s
+                WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                  AND (
+                      s.is_historical = TRUE
+                      OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
+                  )
+                LIMIT 1
+                """,
+                (body.phone,),
+            )
+            if cur.fetchone():
+                raise HTTPException(
+                    status_code=403,
+                    detail="Blocked by historical student protection: phone belongs to a historical student.",
+                )
     return await GoogleContactsClient().sync_contact(
         name=body.name,
         raw_phone=body.phone,

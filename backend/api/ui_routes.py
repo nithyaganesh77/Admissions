@@ -102,8 +102,9 @@ async def list_students(
                        s.balance_fee::float AS balance_fee, s.next_due_date, s.payment_status,
                        s.onboarding_status, s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
                        s.whatsapp_consent, s.updated_at,
-                       COALESCE(gc.sync_status, 'pending') AS contact_sync_status,
+                       COALESCE(gc.sync_status, CASE WHEN (s.is_historical OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)) THEN 'Not Applicable (Historical)' ELSE 'Contact Pending' END) AS contact_sync_status,
                        gc.contact_name AS contact_display_name,
+                       (s.is_historical OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)) AS is_historical_student,
                        (
                            SELECT wo.status FROM whatsapp_outbox wo
                            WHERE wo.ia_number = s.ia_number
@@ -127,6 +128,7 @@ async def list_students(
             for r in rows:
                 r["parent_phone_masked"] = mask_phone(r.pop("parent_phone", ""))
                 r["is_test_record"] = r["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
+                r["eligibility_label"] = "Historical Student" if r.get("is_historical_student") else "New Eligible Admission"
 
             cur.execute(
                 "SELECT DISTINCT board FROM students WHERE demo_run_id IS NULL AND board IS NOT NULL ORDER BY board"
@@ -215,6 +217,10 @@ async def get_student_profile(ia_number: str):
                 stu_out[k] = float(stu_out[k])
             stu_out["parent_phone_masked"] = mask_phone(stu_out["parent_phone"])
             stu_out["student_phone_masked"] = mask_phone(stu_out.get("student_phone"))
+            cur.execute("SELECT 1 FROM historical_student_baseline WHERE roll_no = %s LIMIT 1", (ia_number,))
+            in_hist = cur.fetchone() is not None
+            stu_out["is_historical_student"] = bool(stu_out.get("is_historical") or in_hist)
+            stu_out["eligibility_label"] = "Historical Student" if stu_out["is_historical_student"] else "New Eligible Admission"
             return {
                 "student": stu_out,
                 "payments": payments,
@@ -759,6 +765,18 @@ async def get_integrations_status():
             },
         ],
         "test_mode": settings.test_mode,
+        "historical_protection": {
+            "active": True,
+            "baseline_captured": bool(sync_state.get("historical_baseline_captured")),
+            "baseline_count": int(sync_state.get("historical_baseline_count") or 0),
+            "production_activation_at": sync_state.get("production_activation_at"),
+        },
+        "approval_status": {
+            "documind_production_approved": not bool(settings.documind_academy_mock_mode),
+            "google_contacts_real_approved": not bool(settings.geniecampus_payment_test_only),
+            "whatsapp_sending_approved": bool(settings.whatsapp_send_enabled),
+            "test_only_restrictions": bool(settings.geniecampus_payment_test_only),
+        },
         "failed_logs": _fetch_failed_automation_logs(),
     }
 
