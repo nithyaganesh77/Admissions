@@ -653,6 +653,12 @@ async def sync_confirmed_payments(
             cur.execute(
                 "UPDATE payment_first_sync_state SET last_run_at = NOW(), last_status = 'OK', last_error = NULL WHERE id = 1"
             )
+
+    retried_contacts = await retry_failed_google_contacts(
+        contacts_client=gc,
+        test_only=test_only,
+        allowed_rolls=allowed_rolls,
+    )
     return {
         "status": "ok",
         "test_only": test_only,
@@ -661,8 +667,48 @@ async def sync_confirmed_payments(
         "skipped_unapproved": skipped_unapproved,
         "unchanged_fees": unchanged_fees,
         "flagged_decreased_fees": flagged_decreased_fees,
+        "retried_contacts": retried_contacts,
         "results": results,
     }
+
+
+async def retry_failed_google_contacts(
+    *,
+    contacts_client: GoogleContactsClient | None = None,
+    test_only: bool = True,
+    allowed_rolls: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Automatically retry failed Google Contact syncs for students whose DocuMind document already succeeded."""
+    gc = contacts_client or GoogleContactsClient()
+    retried: list[dict[str, Any]] = []
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.ia_number, gc.phone, gc.contact_name
+                FROM google_contacts_sync gc
+                JOIN students s
+                  ON RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                   = RIGHT(REGEXP_REPLACE(gc.phone, '[^0-9]', '', 'g'), 10)
+                WHERE gc.sync_status = 'Failed'
+                  AND s.documind_receipt_no IS NOT NULL
+                  AND s.demo_run_id IS NULL
+                ORDER BY gc.synced_at ASC
+                LIMIT 10
+                """
+            )
+            failed_rows = cur.fetchall()
+
+    for row in failed_rows:
+        ia_num = row["ia_number"]
+        if test_only and allowed_rolls is not None and ia_num not in allowed_rolls:
+            continue
+        try:
+            res = await gc.sync_contact(name=row["contact_name"], raw_phone=row["phone"])
+            retried.append({"ia_number": ia_num, "status": res.get("status"), "resource_name": res.get("resource_name")})
+        except Exception as exc:
+            retried.append({"ia_number": ia_num, "status": "Failed", "error": str(exc)[:120]})
+    return retried
 
 
 async def _complete_post_receipt_onboarding(
@@ -690,14 +736,53 @@ async def _complete_post_receipt_onboarding(
         academic_year_to=year_to,
         batch=batch,
     )
-    try:
-        c_res = await gc.sync_contact(
-            name=contact_name,
-            raw_phone=student_row["parent_phone"],
-        )
-        contact_status = str(c_res.get("status") or "Saved")
-    except Exception as c_exc:
-        contact_status = f"Failed: {str(c_exc)[:120]}"
+    already_saved_contact = False
+    if not is_first_payment:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT sync_status FROM google_contacts_sync
+                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                      AND sync_status ILIKE 'Saved%%'
+                    LIMIT 1
+                    """,
+                    (student_row["parent_phone"],),
+                )
+                already_saved_contact = cur.fetchone() is not None
+
+    if already_saved_contact:
+        contact_status = "Skipped (Already Synced)"
+    else:
+        try:
+            c_res = await gc.sync_contact(
+                name=contact_name,
+                raw_phone=student_row["parent_phone"],
+            )
+            contact_status = str(c_res.get("status") or "Saved")
+        except Exception as c_exc:
+            contact_status = f"Failed: {str(c_exc)[:120]}"
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                        VALUES (%s, %s, NULL, 'Failed', NOW())
+                        ON CONFLICT (phone) DO UPDATE
+                            SET contact_name = EXCLUDED.contact_name,
+                                sync_status = 'Failed',
+                                synced_at = NOW()
+                        """,
+                        (student_row["parent_phone"], contact_name),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO automation_logs (workflow_name, ia_number, status, error_message)
+                        VALUES ('google_contacts_sync', %s, 'error', %s)
+                        """,
+                        (student_row["ia_number"], str(c_exc)[:300]),
+                    )
 
     wa_status = "skipped_subsequent_payment"
     if is_first_payment:

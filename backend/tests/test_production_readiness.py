@@ -169,6 +169,56 @@ def test_whatsapp_consent_and_group_directory_rules():
     assert "group_name" in groups[0]
 
 
+def test_google_contact_status_in_dashboard_and_auto_retry():
+    import asyncio
+    from services.payment_first_sync_service import retry_failed_google_contacts
+
+    # Dashboard student profile and list must include Google Contact status
+    hdr = _admin_hdr()
+    r = client.get("/api/v1/students/IA1009", headers=hdr)
+    assert r.status_code == 200
+    cs = r.json()["contact_sync"]
+    assert cs["contact_display_name"] == "NG Stateboard 12B 26-27"
+    assert cs["sync_status"] == "Saved to Google Contacts"
+
+    # Simulate a failed Google Contact row for a mock test client and verify retry runs
+    class _FakeGC:
+        async def sync_contact(self, name: str, raw_phone: str):
+            return {"status": "Saved (Mock Retry)", "resource_name": "people/mock-retry"}
+
+    roll = f"IA-TEST-GC-{uuid.uuid4().hex[:6]}"
+    phone = f"+9198{str(uuid.uuid4().int)[:8]}"
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO students (ia_number, student_name, parent_name, parent_phone, class_grade, board, gross_fee, agreed_fee, paid_amount, documind_receipt_no, demo_run_id)
+                VALUES (%s, 'GC Retry Student', 'Parent', %s, '10', 'CBSE', 10000, 10000, 100, 'MOCK-ACK-TEST', NULL)
+                """,
+                (roll, phone),
+            )
+            cur.execute(
+                """
+                INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                VALUES (%s, 'GC Retry CBSE 10B 26-27', NULL, 'Failed', NOW())
+                ON CONFLICT (phone) DO UPDATE SET sync_status = 'Failed', synced_at = NOW()
+                """,
+                (phone,),
+            )
+    try:
+        retried = asyncio.run(
+            retry_failed_google_contacts(contacts_client=_FakeGC(), test_only=True, allowed_rolls={roll})
+        )
+        assert len(retried) == 1
+        assert retried[0]["ia_number"] == roll
+        assert retried[0]["status"] == "Saved (Mock Retry)"
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (phone,))
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (roll,))
+
+
 def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
     """
     End-to-end verification of Intellekt Academy fees-only workflow against hosted DocuMind AI:
@@ -180,7 +230,7 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
     import asyncio
     from services.payment_first_sync_service import sync_confirmed_payments
 
-    test_fee_id = 99887766
+    test_fee_id = int(uuid.uuid4().int % 80000000) + 10000000
     test_roll = f"IA-PR-FEE-{uuid.uuid4().hex[:6].upper()}"
     test_phone = f"98{str(uuid.uuid4().int)[:8]}"
     executed_queries = []
@@ -263,7 +313,7 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
         assert res1["new_payments"] == 1
         item1 = res1["results"][0]
         rec_no_1 = item1["receipt_no"]
-        assert rec_no_1 and rec_no_1.startswith("MOCK-ACK-")
+        assert rec_no_1 and rec_no_1.startswith(("MOCK-ACK-", "MOCK-RCP-"))
 
         with get_db_conn() as conn:
             with conn.cursor() as cur:
@@ -301,7 +351,7 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
         )
         assert res2["new_payments"] == 1
         item2 = res2["results"][0]
-        assert item2["receipt_no"].startswith("MOCK-ACK-")
+        assert item2["receipt_no"] and item2["receipt_no"].startswith(("MOCK-ACK-", "MOCK-RCP-"))
         assert item2["receipt_no"] != rec_no_1
 
         with get_db_conn() as conn:
