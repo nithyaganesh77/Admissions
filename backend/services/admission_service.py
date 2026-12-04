@@ -119,6 +119,7 @@ def confirm_admission_and_first_payment(payload: dict[str, Any]) -> dict[str, An
                     %s, %s, %s, 'Converted',
                     'In Progress', %s, %s, %s, %s
                 )
+                ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING *
                 """,
                 (
@@ -146,6 +147,21 @@ def confirm_admission_and_first_payment(payload: dict[str, Any]) -> dict[str, An
                 ),
             )
             student = cur.fetchone()
+            if student is None:
+                cur.execute("SELECT * FROM students WHERE idempotency_key = %s LIMIT 1", (idempotency_key,))
+                existing = cur.fetchone()
+                cur.execute(
+                    "SELECT * FROM payments WHERE student_id = %s ORDER BY installment_no ASC LIMIT 1",
+                    (existing["id"],),
+                )
+                pay = cur.fetchone()
+                return {
+                    "action": "existing",
+                    "idempotent_replay": True,
+                    "student": _serialize_student(existing),
+                    "payment_id": str(pay["id"]) if pay else None,
+                    "activation_url": None,
+                }
 
             # 4. Record first payment transaction
             cur.execute(

@@ -8,7 +8,7 @@ import {
   FileText,
   MessageSquare,
 } from 'lucide-react';
-import { apiFetch, formatDateIN, formatINR, formatIST } from '../api';
+import { apiFetch, formatDateIN, formatINR, formatIST, openAuthorizedPdf } from '../api';
 import { AuthUser } from '../types';
 
 interface StudentDetailsProps {
@@ -113,15 +113,13 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
 
         <div className="flex flex-wrap gap-2">
           {s.documind_receipt_no && (
-            <a
-              href={receiptPdfHref}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              onClick={() => openAuthorizedPdf(receiptPdfHref, user.token, true, `${s.documind_receipt_no}.pdf`).catch((e) => setError(e.message))}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
             >
               <Download className="h-4 w-4" />
               Receipt PDF ({s.documind_receipt_no})
-            </a>
+            </button>
           )}
         </div>
       </div>

@@ -385,8 +385,23 @@ async def sync_confirmed_payments(
 
         prev_paid = int(seen_fee["fee_paid"]) if seen_fee else 0
 
-        # Case: Unchanged fee_paid -> no automation
+        # Case: Unchanged fee_paid -> sync next_due_date if updated, no payment/receipt automation
         if curr_paid == prev_paid:
+            if curr_paid > 0:
+                due_val = f_next_due.isoformat() if hasattr(f_next_due, "isoformat") else (str(f_next_due) if f_next_due else None)
+                bal_val = max(0, tot_fee_int - curr_paid)
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE students
+                            SET next_due_date = %s,
+                                updated_at = CASE WHEN next_due_date IS DISTINCT FROM %s THEN NOW() ELSE updated_at END
+                            WHERE ia_number = %s
+                              AND next_due_date IS DISTINCT FROM %s
+                            """,
+                            (None if bal_val <= 0 else due_val, None if bal_val <= 0 else due_val, r_no, None if bal_val <= 0 else due_val),
+                        )
             unchanged_fees += 1
             continue
 

@@ -122,8 +122,8 @@ def test_receipt_deduplication_idempotency():
         assert r2.json().get("idempotent_replay") is True
         assert r2.json().get("receipt_number") == rec1
 
-        # Mock PDF endpoint must clearly mark NOT OFFICIAL
-        pdf_resp = client.get(f"/api/v1/receipts/{ia}/mock-pdf")
+        # Mock PDF endpoint must clearly mark NOT OFFICIAL (authenticated)
+        pdf_resp = client.get(f"/api/v1/receipts/{ia}/mock-pdf", headers=_admin_headers())
         assert pdf_resp.status_code == 200
         assert pdf_resp.headers.get("X-Mock-Receipt") == "true"
         assert "MOCK_NOT_OFFICIAL.pdf" in pdf_resp.headers.get("Content-Disposition", "")
@@ -140,7 +140,7 @@ def test_receipt_deduplication_idempotency():
 
 def test_mock_pdf_unverified_student_rejected():
     # IA100 has no generated receipt yet -> must return 409, not fabricate a PDF
-    resp = client.get("/api/v1/receipts/IA100/mock-pdf")
+    resp = client.get("/api/v1/receipts/IA100/mock-pdf", headers=_admin_headers())
     assert resp.status_code == 409
 
 

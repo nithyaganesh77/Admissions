@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Plus, RefreshCw, Settings as SettingsIcon, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Plus, RefreshCw, RotateCcw, Settings as SettingsIcon, Trash2 } from 'lucide-react';
 import { apiFetch, formatIST } from '../api';
 import { AuthUser } from '../types';
 
@@ -9,6 +9,8 @@ interface SettingsProps {
 
 export default function Settings({ user }: SettingsProps) {
   const [integrations, setIntegrations] = useState<any[]>([]);
+  const [failedLogs, setFailedLogs] = useState<any[]>([]);
+  const [testMode, setTestMode] = useState(true);
   const [groups, setGroups] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -17,6 +19,7 @@ export default function Settings({ user }: SettingsProps) {
   const [classGrade, setClassGrade] = useState('10');
   const [subject, setSubject] = useState('All');
   const [batch, setBatch] = useState('26-27');
+  const [groupName, setGroupName] = useState('');
   const [jid, setJid] = useState('');
   const [inviteLink, setInviteLink] = useState('');
   const [savingGroup, setSavingGroup] = useState(false);
@@ -30,6 +33,8 @@ export default function Settings({ user }: SettingsProps) {
         apiFetch('/groups', user.token),
       ]);
       setIntegrations(intRes.integrations || []);
+      setFailedLogs(intRes.failed_logs || []);
+      setTestMode(Boolean(intRes.test_mode));
       setGroups(grpRes.groups || []);
     } catch (err: any) {
       setError(err?.message || 'Failed to load settings.');
@@ -54,10 +59,13 @@ export default function Settings({ user }: SettingsProps) {
           class_grade: classGrade,
           subject,
           batch,
+          group_name: groupName.trim() || `${board} Class ${classGrade} (${batch})`,
           whatsapp_group_jid: jid,
           group_invite_link: inviteLink,
+          is_active: true,
         }),
       });
+      setGroupName('');
       setJid('');
       setInviteLink('');
       await load();
@@ -77,22 +85,40 @@ export default function Settings({ user }: SettingsProps) {
     }
   };
 
+  const handleRetryLog = async (logId: number) => {
+    try {
+      await apiFetch(`/logs/${logId}/retry`, user.token, { method: 'POST' });
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to retry log.');
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <div>
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
             <SettingsIcon className="h-5 w-5 text-indigo-600" />
             Admin Settings & Integrations
+            <span
+              className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
+                testMode
+                  ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                  : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+              }`}
+            >
+              {testMode ? 'Controlled Test Mode' : 'Production Mode'}
+            </span>
           </h2>
           <p className="text-xs text-slate-500">
-            Read-only synchronization status and WhatsApp batch group directory. Credentials are hidden.
+            Read-only synchronization status, WhatsApp batch group directory, and failure recovery. Credentials are hidden.
           </p>
         </div>
         <button
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 self-start sm:self-auto"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -126,22 +152,60 @@ export default function Settings({ user }: SettingsProps) {
         ))}
       </div>
 
+      {/* Pending Automation Failures */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-slate-100 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 text-amber-600" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            Pending Automation Failures ({failedLogs.length})
+          </h3>
+        </div>
+        {failedLogs.length === 0 ? (
+          <div className="p-4 text-xs text-slate-500">No active automation failures.</div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {failedLogs.map((log) => (
+              <div
+                key={log.id}
+                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-slate-900">{log.workflow_name}</span>
+                  {log.ia_number && <span className="ml-2 font-mono text-indigo-700">{log.ia_number}</span>}
+                  <div className="text-slate-600 mt-0.5">{log.error_message || 'Operation error'}</div>
+                  <div className="text-[11px] text-slate-400">
+                    Retries: {log.retry_count} · {formatIST(log.created_at)}
+                  </div>
+                </div>
+                <button
+                  onClick={() => handleRetryLog(log.id)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold self-start sm:self-auto"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* WhatsApp Batch Group Directory */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="px-4 py-3.5 border-b border-slate-100">
           <h3 className="text-sm font-semibold text-slate-900">WhatsApp Batch Group Directory</h3>
           <p className="text-xs text-slate-500">
-            Configure group invite links mapped by Board, Class, Subject, and Batch.
+            Configure group invite links mapped by Board, Class, Subject, Batch, and Group Name.
           </p>
         </div>
 
-        <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
           <input
             type="text"
             required
             value={board}
             onChange={(e) => setBoard(e.target.value)}
-            placeholder="Board (e.g. CBSE)"
+            placeholder="Board (CBSE)"
             className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
@@ -149,7 +213,7 @@ export default function Settings({ user }: SettingsProps) {
             required
             value={classGrade}
             onChange={(e) => setClassGrade(e.target.value)}
-            placeholder="Class (e.g. 10)"
+            placeholder="Class (10)"
             className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
@@ -157,7 +221,7 @@ export default function Settings({ user }: SettingsProps) {
             required
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            placeholder="Subject (e.g. All, P, M)"
+            placeholder="Subject (All/P/M/B)"
             className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
@@ -165,7 +229,14 @@ export default function Settings({ user }: SettingsProps) {
             required
             value={batch}
             onChange={(e) => setBatch(e.target.value)}
-            placeholder="Batch (e.g. 26-27)"
+            placeholder="Batch (26-27)"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <input
+            type="text"
+            value={groupName}
+            onChange={(e) => setGroupName(e.target.value)}
+            placeholder="Group Name"
             className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
@@ -203,6 +274,8 @@ export default function Settings({ user }: SettingsProps) {
                 <th className="px-4 py-2.5">Class</th>
                 <th className="px-4 py-2.5">Subject</th>
                 <th className="px-4 py-2.5">Batch</th>
+                <th className="px-4 py-2.5">Group Name</th>
+                <th className="px-4 py-2.5">Status</th>
                 <th className="px-4 py-2.5">Invite Link</th>
                 <th className="px-4 py-2.5 text-right">Action</th>
               </tr>
@@ -210,7 +283,7 @@ export default function Settings({ user }: SettingsProps) {
             <tbody className="divide-y divide-slate-100">
               {groups.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-500">
+                  <td colSpan={8} className="px-4 py-6 text-center text-xs text-slate-500">
                     No WhatsApp batch groups configured.
                   </td>
                 </tr>
@@ -221,7 +294,17 @@ export default function Settings({ user }: SettingsProps) {
                     <td className="px-4 py-2.5">Class {g.class_grade}</td>
                     <td className="px-4 py-2.5">{g.subject || 'All'}</td>
                     <td className="px-4 py-2.5">{g.batch || '26-27'}</td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate max-w-[260px]">
+                    <td className="px-4 py-2.5">{g.group_name || `${g.board} Class ${g.class_grade}`}</td>
+                    <td className="px-4 py-2.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                          g.is_active !== false ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+                        }`}
+                      >
+                        {g.is_active !== false ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate max-w-[220px]">
                       {g.group_invite_link}
                     </td>
                     <td className="px-4 py-2.5 text-right">

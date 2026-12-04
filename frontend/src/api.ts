@@ -61,3 +61,33 @@ export async function apiFetch<T = any>(
   }
   return data as T;
 }
+
+export async function openAuthorizedPdf(
+  apiPath: string,
+  token: string,
+  download = false,
+  filename = 'receipt.pdf'
+): Promise<void> {
+  const cleanPath = apiPath.startsWith('/api/v1') ? apiPath : `${API_BASE}${apiPath}`;
+  const sep = cleanPath.includes('?') ? '&' : '?';
+  const url = download ? `${cleanPath}${sep}download=true` : cleanPath;
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to load receipt PDF. Please check your permissions.');
+  }
+  const blob = await resp.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  if (download) {
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } else {
+    window.open(blobUrl, '_blank', 'noopener,noreferrer');
+  }
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+}

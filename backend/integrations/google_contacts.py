@@ -286,3 +286,19 @@ class GoogleContactsClient:
                         (status, enquiry_id),
                     )
         return {"mode": self.mode, "status": status, "masked_phone": mask_phone(norm_phone), "resource_name": resource_name}
+
+    async def delete_contact(self, resource_name: str) -> dict[str, Any]:
+        """Delete a Google Contact only when explicitly authorized by an administrator."""
+        if self.mode == "mock":
+            return {"mode": "mock", "status": "deleted_mock", "resource_name": resource_name}
+        access_token = await self._get_access_token()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await self._request_with_retry(
+                client,
+                "DELETE",
+                f"https://people.googleapis.com/v1/{resource_name}:deleteContact",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if resp.status_code not in (200, 204, 404):
+                raise RuntimeError(f"Google People API deleteContact failed ({resp.status_code}): {resp.text}")
+        return {"mode": self.mode, "status": "deleted", "resource_name": resource_name}

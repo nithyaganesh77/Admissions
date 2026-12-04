@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Download, FileText, RefreshCw } from 'lucide-react';
-import { apiFetch, formatINR, formatIST } from '../api';
+import { AlertCircle, Download, Eye, FileText, RefreshCw } from 'lucide-react';
+import { apiFetch, formatINR, formatIST, openAuthorizedPdf } from '../api';
 import { AuthUser } from '../types';
 
 interface ReceiptsProps {
@@ -178,15 +178,22 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
                       </td>
                       <td className="px-4 py-3 text-right">
                         {r.documind_receipt_no ? (
-                          <a
-                            href={pdfHref}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            PDF
-                          </a>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              onClick={() => openAuthorizedPdf(pdfHref, user.token, false, `${r.documind_receipt_no}.pdf`).catch((e) => setError(e.message))}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              View
+                            </button>
+                            <button
+                              onClick={() => openAuthorizedPdf(pdfHref, user.token, true, `${r.documind_receipt_no}.pdf`).catch((e) => setError(e.message))}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              Download
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs text-slate-400">—</span>
                         )}
