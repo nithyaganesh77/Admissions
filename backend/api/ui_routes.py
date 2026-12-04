@@ -420,7 +420,18 @@ async def list_payments(
                 """,
                 tuple([*params, page_size, offset]),
             )
-            items = [{**r, "id": str(r["id"]), "verification_type": "Verified Transaction" if r["verified"] else "Pending Verification"} for r in cur.fetchall()]
+            items = [
+                {
+                    **r,
+                    "id": str(r["id"]),
+                    "verification_type": (
+                        "Payment Acknowledgement (Cumulative Fee Sync)"
+                        if (r.get("payment_method") == "Cumulative Fee Sync" or str(r.get("transaction_ref") or "").startswith("FEE-ACK-"))
+                        else ("Verified Transaction" if r["verified"] else "Pending Verification")
+                    ),
+                }
+                for r in cur.fetchall()
+            ]
 
             cur.execute(
                 """

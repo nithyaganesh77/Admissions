@@ -34,9 +34,10 @@ def test_pdf_download_authorization_required():
     r2 = client.get("/api/v1/receipts/documents/nonexistent-doc/pdf")
     assert r2.status_code == 401
 
-    # Authenticated request for IA100 (no receipt yet) must return 409
+    # Authenticated request for IA100 (has acknowledgement receipt) must return 200
     r3 = client.get("/api/v1/receipts/IA100/mock-pdf", headers=_admin_hdr())
-    assert r3.status_code == 409
+    assert r3.status_code == 200
+    assert r3.headers.get("X-Mock-Receipt") == "true"
 
 
 def test_unpaid_student_and_missing_transaction_and_fully_paid_lifecycle():
@@ -145,7 +146,12 @@ def test_receipt_failure_recovery_and_dashboard_filters():
 
     r2 = client.get("/api/v1/payments?q=IA100", headers=hdr)
     assert r2.status_code == 200
-    assert any(d["ia_number"] == "IA100" for d in r2.json()["detected_increases"])
+    assert any(
+        p["ia_number"] == "IA100"
+        and p["transaction_ref"] == "FEE-ACK-192-0-TO-10"
+        and "Acknowledgement" in p["verification_type"]
+        for p in r2.json()["items"]
+    )
 
     r3 = client.get("/api/v1/receipts", headers=hdr)
     assert r3.status_code == 200

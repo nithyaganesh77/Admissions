@@ -139,9 +139,24 @@ def test_receipt_deduplication_idempotency():
 
 
 def test_mock_pdf_unverified_student_rejected():
-    # IA100 has no generated receipt yet -> must return 409, not fabricate a PDF
-    resp = client.get("/api/v1/receipts/IA100/mock-pdf", headers=_admin_headers())
-    assert resp.status_code == 409
+    # A student with no generated receipt yet -> must return 409, not fabricate a PDF
+    roll = f"IA-TEST-NR-{uuid.uuid4().hex[:6]}"
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO students (ia_number, student_name, parent_name, parent_phone, class_grade, board, gross_fee, agreed_fee, paid_amount, demo_run_id)
+                VALUES (%s, 'No Receipt Student', 'Parent', '+919876543210', '10', 'CBSE', 10000, 10000, 100, 'pytest-noreceipt')
+                """,
+                (roll,),
+            )
+    try:
+        resp = client.get(f"/api/v1/receipts/{roll}/mock-pdf", headers=_admin_headers())
+        assert resp.status_code == 409
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (roll,))
 
 
 def test_rbac_and_five_dashboard_apis():
