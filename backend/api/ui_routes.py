@@ -476,7 +476,37 @@ async def list_invoices(include_test: bool = True):
                        s.agreed_fee::float AS agreed_fee, s.paid_amount::float AS paid_amount,
                        s.balance_fee::float AS balance_fee,
                        s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
-                       s.payment_status, s.onboarding_status, s.updated_at
+                       s.payment_status, s.onboarding_status, s.updated_at,
+                       (
+                           SELECT p.amount::float FROM payments p
+                           WHERE p.ia_number = s.ia_number
+                           ORDER BY p.payment_date DESC LIMIT 1
+                       ) AS latest_payment_amount,
+                       (
+                           SELECT p.payment_method FROM payments p
+                           WHERE p.ia_number = s.ia_number
+                           ORDER BY p.payment_date DESC LIMIT 1
+                       ) AS latest_payment_method,
+                       (
+                           SELECT p.transaction_ref FROM payments p
+                           WHERE p.ia_number = s.ia_number
+                           ORDER BY p.payment_date DESC LIMIT 1
+                       ) AS latest_tx_ref,
+                       (
+                           SELECT p.payment_date FROM payments p
+                           WHERE p.ia_number = s.ia_number
+                           ORDER BY p.payment_date DESC LIMIT 1
+                       ) AS generation_date,
+                       (
+                           SELECT pffs.receipt_verification_status FROM payment_first_fee_seen pffs
+                           WHERE pffs.roll_no = s.ia_number
+                           ORDER BY pffs.updated_at DESC LIMIT 1
+                       ) AS fee_verification_status,
+                       (
+                           SELECT bq.status FROM billing_queue bq
+                           WHERE bq.ia_number = s.ia_number
+                           ORDER BY bq.created_at DESC LIMIT 1
+                       ) AS queue_status
                 FROM students s
                 WHERE s.demo_run_id IS NULL {test_cond}
                 ORDER BY s.updated_at DESC
@@ -486,10 +516,30 @@ async def list_invoices(include_test: bool = True):
             invoices = cur.fetchall()
             for inv in invoices:
                 rec_no = inv.get("documind_receipt_no") or ""
-                inv["is_test_receipt"] = bool(
+                is_ack = (
+                    inv.get("latest_payment_method") == "Cumulative Fee Sync"
+                    or str(inv.get("latest_tx_ref") or "").startswith("FEE-ACK-")
+                    or rec_no.startswith(("MOCK-ACK-", "IA-ACK-"))
+                )
+                is_test = bool(
                     settings.documind_academy_mock_mode
-                    or rec_no.startswith(("TEST", "DM-TEST", "DM-DEMO"))
+                    or rec_no.startswith(("TEST", "DM-TEST", "DM-DEMO", "MOCK-"))
                     or inv["ia_number"].startswith(("IA-TEST", "IA-DUMMY"))
+                )
+                inv["is_test_receipt"] = is_test
+                inv["document_type_label"] = "Payment Acknowledgement" if is_ack else "Verified Official Receipt"
+                if inv.get("queue_status") in ("Failed", "Pending"):
+                    inv["doc_status"] = "Failed Generation" if inv.get("queue_status") == "Failed" else "Generation Pending"
+                elif not rec_no:
+                    inv["doc_status"] = "Generation Pending"
+                elif is_test:
+                    inv["doc_status"] = "Test Document"
+                elif is_ack:
+                    inv["doc_status"] = "Approval Pending"
+                else:
+                    inv["doc_status"] = "Issued"
+                inv["verification_status"] = inv.get("fee_verification_status") or (
+                    "Cumulative Fee Sync" if is_ack else "Verified Transaction"
                 )
             cur.execute(
                 """

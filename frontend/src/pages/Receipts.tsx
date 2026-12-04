@@ -114,25 +114,27 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                <th className="px-4 py-3">Roll No / Student</th>
-                <th className="px-4 py-3">Receipt No</th>
-                <th className="px-4 py-3 text-right">Paid</th>
+                <th className="px-4 py-3">Document No</th>
+                <th className="px-4 py-3">Student / Roll No</th>
+                <th className="px-4 py-3">Type & Status</th>
+                <th className="px-4 py-3 text-right">Detected Amt</th>
+                <th className="px-4 py-3 text-right">Total Paid</th>
                 <th className="px-4 py-3 text-right">Pending</th>
-                <th className="px-4 py-3">Updated</th>
-                <th className="px-4 py-3 text-right">PDF</th>
+                <th className="px-4 py-3">Generated</th>
+                <th className="px-4 py-3 text-right">PDF / Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={8} className="px-4 py-10 text-center text-xs text-slate-500">
                     Loading receipts...
                   </td>
                 </tr>
               ) : receipts.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
-                    No receipts found.
+                  <td colSpan={8} className="px-4 py-10 text-center text-xs text-slate-500">
+                    No documents found.
                   </td>
                 </tr>
               ) : (
@@ -142,6 +144,15 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
                     : r.receipt_pdf_url || `/api/v1/receipts/${encodeURIComponent(r.ia_number)}/mock-pdf`;
                   return (
                     <tr key={r.ia_number} className="hover:bg-slate-50">
+                      <td className="px-4 py-3">
+                        {r.documind_receipt_no ? (
+                          <div className="font-mono text-xs font-semibold text-slate-900">
+                            {r.documind_receipt_no}
+                          </div>
+                        ) : (
+                          <span className="text-xs text-amber-700 font-medium">Pending</span>
+                        )}
+                      </td>
                       <td
                         onClick={() => onOpenStudent(r.ia_number)}
                         className="px-4 py-3 cursor-pointer"
@@ -150,31 +161,40 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
                         <div className="text-xs font-mono text-indigo-700">{r.ia_number}</div>
                       </td>
                       <td className="px-4 py-3">
-                        {r.documind_receipt_no ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-xs font-semibold text-slate-800">
-                              {r.documind_receipt_no}
-                            </span>
-                            {r.is_test_receipt && (
-                              <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-semibold">
-                                Test Receipt
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-xs text-amber-700 font-medium">
-                            Payment recorded — receipt pending verification
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold">
+                            {r.document_type_label || 'Payment Acknowledgement'}
                           </span>
-                        )}
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              r.doc_status === 'Test Document'
+                                ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                                : r.doc_status === 'Failed Generation'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : r.doc_status === 'Issued'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            {r.doc_status || 'Test Document'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {r.verification_status || 'Cumulative Fee Sync'}
+                          {r.queue_status ? ` · Retry: ${r.queue_status}` : ''}
+                        </div>
                       </td>
-                      <td className="px-4 py-3 text-right font-semibold text-emerald-700">
+                      <td className="px-4 py-3 text-right font-semibold text-slate-800 whitespace-nowrap">
+                        {formatINR(r.latest_payment_amount ?? r.paid_amount)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-semibold text-emerald-700 whitespace-nowrap">
                         {formatINR(r.paid_amount)}
                       </td>
-                      <td className="px-4 py-3 text-right font-semibold text-amber-700">
+                      <td className="px-4 py-3 text-right font-semibold text-amber-700 whitespace-nowrap">
                         {formatINR(r.balance_fee)}
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
-                        {formatIST(r.updated_at)}
+                        {formatIST(r.generation_date || r.updated_at)}
                       </td>
                       <td className="px-4 py-3 text-right">
                         {r.documind_receipt_no ? (

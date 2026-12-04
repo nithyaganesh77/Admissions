@@ -1,73 +1,79 @@
-# Privacy Policy Draft — Intellekt Academy Contacts Automation
+# Privacy Policy Draft — Intellekt Academy
 
-> **Status:** Draft pending Intellekt Academy approval prior to publishing at `https://intellektgenie.com/privacy-policy`.
-
----
-
-## 1. Homepage Description & Link Snippet (for `https://intellektgenie.com/`)
-
-Add the following section/notice and link to the application homepage (`https://intellektgenie.com/`):
-
-> **Intellekt Academy Contacts Automation**
->
-> Intellekt Academy uses an internal Contacts Automation integration to synchronize verified student and parent enquiry contact details (name and phone number) into the academy's authorized Google Contacts account via the Google People API, with automatic duplicate detection so staff can communicate with parents and students reliably.
->
-> View our [Privacy Policy](https://intellektgenie.com/privacy-policy) for full details on how Google user data and contact information are accessed, used, stored, and protected.
+> **Status:** Draft pending Intellekt Academy legal & management approval prior to publishing at `https://intellektgenie.com/privacy-policy`.  
+> **Note:** Items marked `[ACADEMY CONFIRMATION REQUIRED]` must be verified and filled in by an authorized representative before publication. Do not deploy to `intellektgenie.com` without explicit authorization.
 
 ---
 
-## 2. Full Privacy Policy (for `https://intellektgenie.com/privacy-policy`)
-
-**Effective Date:** December 2, 2026  
-**Entity:** Intellekt Genie Pvt Ltd / Intellekt Academy  
+**Effective Date:** `[ACADEMY CONFIRMATION REQUIRED — Publication Date]`  
+**Data Fiduciary / Entity:** Intellekt Academy (`[ACADEMY CONFIRMATION REQUIRED — Legal Entity / Registration Name]`)  
+**Registered Address:** `[ACADEMY CONFIRMATION REQUIRED — Physical Address]`  
 **Website:** https://intellektgenie.com  
 **Privacy Policy URL:** https://intellektgenie.com/privacy-policy  
-**Contact Email:** intellektacademy2022@gmail.com
+**Grievance / Privacy Contact Email:** intellektacademy2022@gmail.com (`[ACADEMY CONFIRMATION REQUIRED — Confirm Designated Grievance Officer & Phone]`)
 
-### 1. Overview
-This Privacy Policy explains how **Intellekt Academy** ("we", "our", or "the Academy") accesses, uses, stores, and protects information when operating the **Intellekt Academy Contacts Automation** application, including data accessed through the **Google People API**.
+---
 
-### 2. Google People API Usage
-Our application connects only to an authorized Intellekt Academy Google account using OAuth 2.0 with the minimum required scope:
-- `https://www.googleapis.com/auth/contacts` — used solely to search for existing contacts and create new contact entries in the academy's authorized Google Contacts account.
+## 1. Overview & Applicable Law
+This Privacy Policy explains how **Intellekt Academy** ("the Academy", "we", "our") collects, processes, stores, and protects personal data of students and parents/guardians when operating our admission, fee tracking, document generation, and parent communication automation systems.
 
-We do **not** request access to Gmail, Google Drive, Google Calendar, or unrelated Google profile data.
+This policy is structured in alignment with the **Digital Personal Data Protection Act, 2023 (DPDP Act, 2023)** of India and the **Google API Services User Data Policy** (Limited Use requirements).
 
-### 3. Student and Parent Contact Information
-When an enquiry or admission record is processed by authorized academy workflows, the following contact information may be processed:
-- **Student or Parent Name** (sanitized display/given name)
-- **Phone Number** (normalized with country code, e.g., `+91`)
+---
 
-No sensitive financial credentials, passwords, or unrelated personal files are sent to Google Contacts.
+## 2. Personal Information Collected
+Only the minimum necessary information is processed after a confirmed fee payment (`fees.fee_paid > 0`):
+- **Student Details:** Student name, admission/roll number (`roll_no`), board, class/grade, enrolled subjects, academic year/batch, optional student phone number.
+- **Parent / Guardian Details:** Parent/guardian name, primary mobile number (normalized to `+91` format).
+- **Fee & Document Records:** Total agreed fee, cumulative fee paid, newly detected payment amount, pending balance, next due date, DocuMind document number, document ID, and PDF download reference.
+- **Synchronization Metadata:** Google Contacts `resource_name` and sync status; WhatsApp group invitation delivery status and consent record.
 
-### 4. Contact Creation and Duplicate Detection
-To prevent duplicate entries in the academy's Google Contacts:
-1. The application checks its internal synchronization record (`google_contacts_sync`) for the normalized phone number.
-2. When operating in live Google People API mode, the application queries `people:searchContacts` using the normalized phone number.
-3. If a matching contact already exists, no duplicate contact is created.
-4. Only if no matching contact exists does the application call `people:createContact` to save the contact name and mobile phone number.
+We do **not** collect or store bank passwords, UPI PINs, card numbers, or unrelated personal files.
 
-### 5. Data Access, Storage, Sharing, Retention, and Deletion
-- **Access:** Only authorized Intellekt Academy administrators and automated admissions workflows have access to the contact synchronization system.
-- **Storage:** Contact synchronization metadata (normalized phone number, Google People API `resource_name`, and sync status) is stored in the academy's secured PostgreSQL database. OAuth client credentials and refresh tokens are stored securely in server-side environment configuration and excluded from version control.
-- **Sharing:** We do **not** sell, rent, trade, or share student, parent, or Google Contacts data with third-party advertisers, data brokers, or unauthorized external parties.
-- **Retention:** Contact records are retained only for as long as needed for academy admissions, parent communication, and administrative operations.
-- **Deletion:** Parents, students, or authorized staff may request correction or deletion of contact records at any time by contacting the Academy. Upon verified request, the record will be removed from the academy's synchronization records and Google Contacts.
+---
 
-### 6. OAuth Authorization and Revocation
-Access to Google Contacts is granted explicitly by an authorized Intellekt Academy Google account holder via Google's OAuth 2.0 consent flow.
-- You may revoke the application's access at any time through your Google Account permissions page: [https://myaccount.google.com/permissions](https://myaccount.google.com/permissions).
-- Revoking access immediately stops the application from reading or creating contacts in that Google account.
+## 3. Purpose of Processing
+Personal data is processed strictly for:
+1. **Admission & Fee Management:** Displaying paid students, fee balances, and due dates in the internal staff dashboard.
+2. **Financial Document Generation (DocuMind AI):** Generating downloadable payment acknowledgements (and, when approved, official fee receipts).
+3. **Staff Contact Synchronization (Google Contacts):** Saving formatted parent/student contact entries (`StudentName Board ClassSubject Batch`) in the Academy's authorized Google account for official communication.
+4. **Class Batch Onboarding (Meta WhatsApp Cloud API):** Sending a single authorized class WhatsApp group invitation link after payment confirmation and explicit consent.
 
-### 7. Data Security and Privacy Protections
-We implement technical and organizational safeguards to protect contact and OAuth data, including:
-- HTTPS/TLS encryption for all API communication with Google OAuth and Google People API endpoints.
-- Least-privilege OAuth scoping (`https://www.googleapis.com/auth/contacts` only).
-- Server-side storage of OAuth tokens without exposing credentials in client interfaces, logs, or source repositories.
-- Phone number masking in application logs and status responses.
+---
 
-### 8. Compliance with Google API Services User Data Policy
-Intellekt Academy Contacts Automation's use and transfer to any other app of information received from Google APIs will adhere to the **Google API Services User Data Policy**, including the **Limited Use** requirements:
-- Google Contacts data is used strictly to provide and maintain the academy's contact synchronization and duplicate-prevention functionality.
-- Google user data is **not** used for advertising, profiling, or training generalized AI/ML models.
-- Human access to Google user data is restricted to authorized academy personnel for support, security, or legal compliance purposes.
+## 4. Children's Personal Information & Parental Consent (DPDP Act, 2023 Section 9)
+Because enrolled students may be minors (under 18 years of age):
+- Processing of student personal data and parent contact details requires **verifiable consent of a parent or lawful guardian** prior to non-essential external communications (such as WhatsApp group invitations).
+- We do **not** engage in behavioral tracking, targeted advertising, or profiling of children.
+- WhatsApp invitations are **blocked by default** unless explicit, auditable parental/guardian consent is recorded.
+
+---
+
+## 5. Third-Party Service Providers (Sub-Processors)
+To deliver the services above, limited data is processed via:
+1. **GenieCampus (Railway PostgreSQL):** Authoritative student & fee database accessed strictly in **read-only** mode.
+2. **DocuMind AI:** Hosted at `https://documind.kizuna2026.workers.dev` / `https://automation-website-pyp9.onrender.com` for tenant-isolated A4 PDF generation and PostgreSQL BYTEA storage.
+3. **Google People API (Google Contacts):** Connected via OAuth 2.0 (`https://www.googleapis.com/auth/contacts` scope only) under the Academy's authorized Google account. Does not access Gmail, Drive, or Calendar. Adheres strictly to Google API Services User Data Policy Limited Use rules.
+4. **Meta WhatsApp Business Cloud API:** Official Meta Cloud API for sending the approved `class_group_invitation` template when authorized.
+
+We do **not** sell, rent, or trade student or parent data to third parties.
+
+---
+
+## 6. Data Storage & Security Measures
+- **Transport & Storage:** HTTPS/TLS encryption for external API calls; PostgreSQL storage with tenant isolation and BYTEA PDF persistence.
+- **Access Control:** Role-Based Access Control (`admin`, `counselor`, `accountant`) with JWT session expiration, bcrypt password hashing, and authenticated PDF downloads.
+- **Data Minimization & Masking:** Phone numbers are masked in logs and list views (`+91******XXXX`); API keys, tokens, and database credentials are stored only in server environment variables and excluded from source code and UI.
+
+---
+
+## 7. Data Retention & Deletion Procedures
+- **Retention Period:** `[ACADEMY CONFIRMATION REQUIRED — Specify exact retention period in years after student graduation/withdrawal, e.g., per Indian accounting/educational recordkeeping rules]`.
+- **Deletion & Correction Rights:** Parents/guardians or authorized staff may request correction or deletion of contact records and personal data at any time via `intellektacademy2022@gmail.com`.
+- **Authorized Contact Deletion:** Administrators can execute authorized deletion of synced Google Contacts (`DELETE /api/v1/contacts/{ia_number}`), and Google account OAuth access can be revoked anytime at `https://myaccount.google.com/permissions`.
+
+---
+
+## 8. Consent Management & Withdrawal
+- Parents/guardians may withdraw WhatsApp messaging or contact-sync consent at any time by contacting the Academy at `intellektacademy2022@gmail.com`.
+- Upon withdrawal, no further automated WhatsApp invitations are sent and authorized contact/record deletion is performed as requested.
