@@ -1,0 +1,245 @@
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, Plus, RefreshCw, Settings as SettingsIcon, Trash2 } from 'lucide-react';
+import { apiFetch, formatIST } from '../api';
+import { AuthUser } from '../types';
+
+interface SettingsProps {
+  user: AuthUser;
+}
+
+export default function Settings({ user }: SettingsProps) {
+  const [integrations, setIntegrations] = useState<any[]>([]);
+  const [groups, setGroups] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [board, setBoard] = useState('CBSE');
+  const [classGrade, setClassGrade] = useState('10');
+  const [subject, setSubject] = useState('All');
+  const [batch, setBatch] = useState('26-27');
+  const [jid, setJid] = useState('');
+  const [inviteLink, setInviteLink] = useState('');
+  const [savingGroup, setSavingGroup] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [intRes, grpRes] = await Promise.all([
+        apiFetch('/integrations/status', user.token),
+        apiFetch('/groups', user.token),
+      ]);
+      setIntegrations(intRes.integrations || []);
+      setGroups(grpRes.groups || []);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load settings.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [user.token]);
+
+  const handleSaveGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingGroup(true);
+    setError(null);
+    try {
+      await apiFetch('/groups', user.token, {
+        method: 'POST',
+        body: JSON.stringify({
+          board,
+          class_grade: classGrade,
+          subject,
+          batch,
+          whatsapp_group_jid: jid,
+          group_invite_link: inviteLink,
+        }),
+      });
+      setJid('');
+      setInviteLink('');
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to save WhatsApp batch group.');
+    } finally {
+      setSavingGroup(false);
+    }
+  };
+
+  const handleDeleteGroup = async (groupId: string) => {
+    try {
+      await apiFetch(`/groups/${encodeURIComponent(groupId)}`, user.token, { method: 'DELETE' });
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to delete group.');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+            <SettingsIcon className="h-5 w-5 text-indigo-600" />
+            Admin Settings & Integrations
+          </h2>
+          <p className="text-xs text-slate-500">
+            Read-only synchronization status and WhatsApp batch group directory. Credentials are hidden.
+          </p>
+        </div>
+        <button
+          onClick={load}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
+      </div>
+
+      {error && (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-700">{error}</div>
+      )}
+
+      {/* Integration Status Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {integrations.map((item) => (
+          <div key={item.key} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-sm text-slate-900">{item.name}</div>
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+            </div>
+            <div className="text-xs font-medium text-indigo-700">{item.status}</div>
+            <div className="text-[11px] text-slate-500">Mode: {item.mode}</div>
+            {item.allowlist && (
+              <div className="text-[11px] text-slate-600 font-mono">Allowlist: {item.allowlist}</div>
+            )}
+            {item.last_poll_at && (
+              <div className="text-[11px] text-slate-500">Last poll: {formatIST(item.last_poll_at)}</div>
+            )}
+            {item.missing && (
+              <div className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">{item.missing}</div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {/* WhatsApp Batch Group Directory */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-slate-100">
+          <h3 className="text-sm font-semibold text-slate-900">WhatsApp Batch Group Directory</h3>
+          <p className="text-xs text-slate-500">
+            Configure group invite links mapped by Board, Class, Subject, and Batch.
+          </p>
+        </div>
+
+        <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+          <input
+            type="text"
+            required
+            value={board}
+            onChange={(e) => setBoard(e.target.value)}
+            placeholder="Board (e.g. CBSE)"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <input
+            type="text"
+            required
+            value={classGrade}
+            onChange={(e) => setClassGrade(e.target.value)}
+            placeholder="Class (e.g. 10)"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <input
+            type="text"
+            required
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            placeholder="Subject (e.g. All, P, M)"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <input
+            type="text"
+            required
+            value={batch}
+            onChange={(e) => setBatch(e.target.value)}
+            placeholder="Batch (e.g. 26-27)"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <input
+            type="text"
+            required
+            value={jid}
+            onChange={(e) => setJid(e.target.value)}
+            placeholder="Group JID"
+            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+          />
+          <div className="flex gap-2">
+            <input
+              type="url"
+              required
+              value={inviteLink}
+              onChange={(e) => setInviteLink(e.target.value)}
+              placeholder="Invite URL"
+              className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            />
+            <button
+              type="submit"
+              disabled={savingGroup}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" /> Save
+            </button>
+          </div>
+        </form>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs sm:text-sm">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase text-slate-500">
+                <th className="px-4 py-2.5">Board</th>
+                <th className="px-4 py-2.5">Class</th>
+                <th className="px-4 py-2.5">Subject</th>
+                <th className="px-4 py-2.5">Batch</th>
+                <th className="px-4 py-2.5">Invite Link</th>
+                <th className="px-4 py-2.5 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {groups.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-500">
+                    No WhatsApp batch groups configured.
+                  </td>
+                </tr>
+              ) : (
+                groups.map((g) => (
+                  <tr key={g.id}>
+                    <td className="px-4 py-2.5 font-medium">{g.board}</td>
+                    <td className="px-4 py-2.5">Class {g.class_grade}</td>
+                    <td className="px-4 py-2.5">{g.subject || 'All'}</td>
+                    <td className="px-4 py-2.5">{g.batch || '26-27'}</td>
+                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate max-w-[260px]">
+                      {g.group_invite_link}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        onClick={() => handleDeleteGroup(g.id)}
+                        className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        title="Delete group"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

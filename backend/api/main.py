@@ -1,21 +1,50 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+from api.config import get_settings
 from api.db import get_db_conn
-from api.routes import receive_geniecampus_webhook, router as admissions_router
+from api.routes import (
+    receive_geniecampus_webhook,
+    receive_whatsapp_webhook,
+    router as admissions_router,
+    verify_whatsapp_webhook_challenge,
+)
 from api.ui_routes import ui_router
 from mocks.mock_routes import mock_router
+from services.payment_first_sync_service import payment_first_sync_loop
 
 limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    tasks: list[asyncio.Task] = []
+    settings = get_settings()
+    if settings.geniecampus_payment_sync_enabled:
+        tasks.append(asyncio.create_task(payment_first_sync_loop()))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 app = FastAPI(
     title="Intellekt Academy Admissions & Onboarding API",
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 app.state.limiter = limiter
@@ -33,6 +62,8 @@ app.include_router(admissions_router)
 app.include_router(ui_router)
 app.include_router(mock_router)
 app.add_api_route("/webhooks/geniecampus", receive_geniecampus_webhook, methods=["POST"], tags=["Webhooks"])
+app.add_api_route("/webhooks/whatsapp", verify_whatsapp_webhook_challenge, methods=["GET"], tags=["Webhooks"])
+app.add_api_route("/webhooks/whatsapp", receive_whatsapp_webhook, methods=["POST"], tags=["Webhooks"])
 
 
 @app.get("/health", tags=["Health"])

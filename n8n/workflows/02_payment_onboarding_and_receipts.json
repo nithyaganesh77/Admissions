@@ -1,0 +1,752 @@
+[
+  {
+    "id": "rV5elWsF5Q1IREMN",
+    "name": "02_payment_onboarding_and_receipts",
+    "active": true,
+    "settings": {
+      "executionOrder": "v1",
+      "timezone": "Asia/Kolkata"
+    },
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## SECTION A: TRIGGERS & INPUTS (Blue)\nFirst Payment, Subsequent Installment, Billing Queue Complete, Fee Reminders & Retries",
+          "height": 820,
+          "width": 260,
+          "color": 5
+        },
+        "id": "sn-w2-a",
+        "name": "Sticky Note - Triggers",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          120,
+          40
+        ]
+      },
+      {
+        "parameters": {
+          "content": "## SECTION B: LEDGER & IA NUMBER PRESERVATION\nPreserve GenieCampus-issued IA numbers & unique payment_id; never infer payments from aggregate fee_paid",
+          "height": 540,
+          "width": 520,
+          "color": 6
+        },
+        "id": "sn-w2-bc",
+        "name": "Sticky Note - Ledger & IA",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          420,
+          40
+        ]
+      },
+      {
+        "parameters": {
+          "content": "## SECTION F: INLINE ERROR HANDLING & RECOVERY (Red)\nLogs masked errors to PostgreSQL, notifies admin & supports retry recovery",
+          "height": 260,
+          "width": 560,
+          "color": 3
+        },
+        "id": "sn-w2-f",
+        "name": "Sticky Note - Errors",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          960,
+          620
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "admission-confirmed",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "w2-wh-adm",
+        "name": "Webhook First Payment",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          160,
+          120
+        ],
+        "webhookId": "ia-w2-admission"
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "installment-payment",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "w2-wh-inst",
+        "name": "Webhook Subsequent Installment",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          160,
+          320
+        ],
+        "webhookId": "ia-w2-installment"
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "billing-queue-complete",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "w2-wh-bq",
+        "name": "Webhook Billing Queue Complete",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          160,
+          460
+        ],
+        "webhookId": "ia-w2-bq-complete"
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "conditions": [
+              {
+                "id": "c1",
+                "leftValue": "={{ $json.body.admission_status }}",
+                "rightValue": "Converted",
+                "operator": {
+                  "type": "string",
+                  "operation": "equals"
+                }
+              },
+              {
+                "id": "c2",
+                "leftValue": "={{ $json.body.payment_verified }}",
+                "rightValue": true,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true"
+                }
+              },
+              {
+                "id": "c3",
+                "leftValue": "={{ Number($json.body.paid_amount) }}",
+                "rightValue": 0,
+                "operator": {
+                  "type": "number",
+                  "operation": "gt"
+                }
+              }
+            ],
+            "combinator": "and",
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "loose",
+              "version": 2
+            }
+          }
+        },
+        "id": "w2-if-adm",
+        "name": "Verify Admission & First Payment",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          440,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/admissions/confirm",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json.body) }}",
+          "options": {
+            "timeout": 20000
+          }
+        },
+        "id": "w2-http-adm",
+        "name": "Confirm Admission & Generate IA Number",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          680,
+          100
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000,
+        "onError": "continueErrorOutput"
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "conditions": [
+              {
+                "id": "c-rep",
+                "leftValue": "={{ $json.idempotent_replay }}",
+                "rightValue": false,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "false"
+                }
+              }
+            ],
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "loose",
+              "version": 2
+            },
+            "combinator": "and"
+          }
+        },
+        "id": "w2-if-rep",
+        "name": "New Admission (Not Replay)?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          900,
+          100
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/receipts/generate",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ ia_number: $json.student.ia_number, student_id: $json.student.id, payment_id: $json.payment_id, customer_name: $json.student.parent_name, customer_phone: $json.student.parent_phone, amount_paid: $json.student.paid_amount, agreed_fee: $json.student.agreed_fee, balance_fee: $json.student.balance_fee, total_terms: $json.student.total_terms, transaction_ref: $json.student.idempotency_key || ('TX-' + $json.student.ia_number), simulate_failure: Boolean($('Webhook First Payment').item.json.body.simulate_documind_failure || $('Webhook First Payment').item.json.body.simulate_gimbooks_failure) }) }}",
+          "options": {
+            "timeout": 20000
+          }
+        },
+        "id": "w2-http-inv",
+        "name": "Generate DocuMind AI Receipt",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1040,
+          100
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000,
+        "onError": "continueErrorOutput"
+      },
+      {
+        "parameters": {
+          "method": "GET",
+          "url": "={{ ($env.BACKEND_INTERNAL_URL || 'http://backend:8000') + '/api/v1/groups/lookup?class_grade=' + encodeURIComponent($('Confirm Admission & Generate IA Number').item.json.student.class_grade) + '&board=' + encodeURIComponent($('Confirm Admission & Generate IA Number').item.json.student.board) }}",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          }
+        },
+        "id": "w2-http-grp",
+        "name": "Lookup WhatsApp Batch Group",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1560,
+          100
+        ]
+      },
+      {
+        "parameters": {
+          "method": "PATCH",
+          "url": "={{ ($env.BACKEND_INTERNAL_URL || 'http://backend:8000') + '/api/v1/students/' + $('Confirm Admission & Generate IA Number').item.json.student.ia_number + '/onboarding-status?status_value=Completed' }}",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          }
+        },
+        "id": "w2-http-done",
+        "name": "Mark Onboarding Completed",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          2040,
+          100
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { ...$('Confirm Admission & Generate IA Number').first().json, invoice: $('Confirm Admission & Generate IA Number').first().json.idempotent_replay ? { idempotent_replay: true } : $('Generate DocuMind AI Receipt').first().json } }}",
+          "options": {}
+        },
+        "id": "w2-resp-adm",
+        "name": "Respond Admission Result",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          2240,
+          160
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/payments/installment",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json.body) }}"
+        },
+        "id": "w2-http-inst",
+        "name": "Record Subsequent Installment",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          480,
+          320
+        ],
+        "onError": "continueErrorOutput"
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/receipts/generate",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ ia_number: $json.student.ia_number, student_id: $json.student.id, payment_id: $json.payment_id, customer_name: $json.student.parent_name, customer_phone: $json.student.parent_phone, amount_paid: $('Webhook Subsequent Installment').item.json.body.amount, agreed_fee: $json.student.agreed_fee, balance_fee: $json.student.balance_fee, total_terms: $json.student.total_terms, transaction_ref: $('Webhook Subsequent Installment').item.json.body.transaction_ref }) }}"
+        },
+        "id": "w2-http-inst-inv",
+        "name": "Generate Installment Receipt",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1040,
+          320
+        ],
+        "onError": "continueErrorOutput"
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ $('Record Subsequent Installment').item.json }}",
+          "options": {}
+        },
+        "id": "w2-resp-inst",
+        "name": "Respond Installment Result",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1560,
+          320
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/whatsapp/send",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ ia_number: $json.body.ia_number, to_phone: $json.body.parent_phone || '+919999999999', template_name: 'official_fee_receipt', message_type: 'billing_queue_invoice', consent_granted: true, document_url: $json.body.invoice_pdf_url, document_filename: $json.body.invoice_number + '.pdf', body_params: [$json.body.parent_name || 'Parent', $json.body.ia_number, String($json.body.paid_amount || ''), String($json.body.balance_fee || '')] }) }}"
+        },
+        "id": "w2-http-bq-wa",
+        "name": "Deliver Completed Billing Queue Invoice",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1560,
+          460
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { status: 'billing_queue_resumed', whatsapp: $json } }}",
+          "options": {}
+        },
+        "id": "w2-resp-bq",
+        "name": "Respond Billing Queue Resume",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1800,
+          460
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/logs",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ workflow_name: '02_admission_payment_onboarding', status: 'error', error_message: String($json.error?.message || $json.message || 'Workflow 2 error').replace(/\\+?91[6-9]\\d{9}/g, '+91******XXXX'), metadata: { branch: 'inline_error_recovery' } }) }}"
+        },
+        "id": "w2-http-err-log",
+        "name": "Log Admission Error (Masked)",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1040,
+          720
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { error: true, logged: true, message: 'Operation failed safely and logged for retry' } }}",
+          "options": {
+            "responseCode": 500
+          }
+        },
+        "id": "w2-resp-err",
+        "name": "Respond Error (500)",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1300,
+          720
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "geniecampus-payment",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "gc-pay-webhook",
+        "name": "Webhook GenieCampus Payment",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          220,
+          960
+        ],
+        "webhookId": "geniecampus-payment"
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{$env.BACKEND_INTERNAL_URL || 'http://backend:8000'}}/api/v1/webhooks/geniecampus",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-Intellekt-Event-Id",
+                "value": "={{$json.headers['x-intellekt-event-id'] || ''}}"
+              },
+              {
+                "name": "X-Intellekt-Timestamp",
+                "value": "={{$json.headers['x-intellekt-timestamp'] || ''}}"
+              },
+              {
+                "name": "X-Intellekt-Signature",
+                "value": "={{$json.headers['x-intellekt-signature'] || ''}}"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+          "options": {
+            "timeout": 30000
+          }
+        },
+        "id": "gc-pay-forward",
+        "name": "Forward GenieCampus Payment Webhook",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          480,
+          960
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ $json }}",
+          "options": {}
+        },
+        "id": "gc-pay-respond",
+        "name": "Respond GenieCampus Payment",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          740,
+          960
+        ]
+      }
+    ],
+    "connections": {
+      "Webhook First Payment": {
+        "main": [
+          [
+            {
+              "node": "Verify Admission & First Payment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Webhook Subsequent Installment": {
+        "main": [
+          [
+            {
+              "node": "Record Subsequent Installment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Webhook Billing Queue Complete": {
+        "main": [
+          [
+            {
+              "node": "Deliver Completed Billing Queue Invoice",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Verify Admission & First Payment": {
+        "main": [
+          [
+            {
+              "node": "Confirm Admission & Generate IA Number",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Log Admission Error (Masked)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Confirm Admission & Generate IA Number": {
+        "main": [
+          [
+            {
+              "node": "New Admission (Not Replay)?",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Log Admission Error (Masked)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "New Admission (Not Replay)?": {
+        "main": [
+          [
+            {
+              "node": "Generate DocuMind AI Receipt",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Admission Result",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Generate DocuMind AI Receipt": {
+        "main": [
+          [
+            {
+              "node": "Lookup WhatsApp Batch Group",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Log Admission Error (Masked)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lookup WhatsApp Batch Group": {
+        "main": [
+          [
+            {
+              "node": "Mark Onboarding Completed",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Onboarding Completed": {
+        "main": [
+          [
+            {
+              "node": "Respond Admission Result",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Subsequent Installment": {
+        "main": [
+          [
+            {
+              "node": "Generate Installment Receipt",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Log Admission Error (Masked)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Generate Installment Receipt": {
+        "main": [
+          [
+            {
+              "node": "Respond Installment Result",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Log Admission Error (Masked)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Deliver Completed Billing Queue Invoice": {
+        "main": [
+          [
+            {
+              "node": "Respond Billing Queue Resume",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Log Admission Error (Masked)": {
+        "main": [
+          [
+            {
+              "node": "Respond Error (500)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Webhook GenieCampus Payment": {
+        "main": [
+          [
+            {
+              "node": "Forward GenieCampus Payment Webhook",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Forward GenieCampus Payment Webhook": {
+        "main": [
+          [
+            {
+              "node": "Respond GenieCampus Payment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  }
+]

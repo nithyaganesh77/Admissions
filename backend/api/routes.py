@@ -28,16 +28,9 @@ from integrations.whatsapp import WhatsAppClient
 from services.geniecampus_webhook_service import ConflictingEventIdError, process_geniecampus_webhook_event
 from services.admission_service import (
     confirm_admission_and_first_payment,
-    get_due_reminders,
     record_subsequent_installment,
 )
 from services.billing_queue_service import retry_billing_queue_item, retry_due_billing_items
-from services.enquiry_service import (
-    list_pending_followups,
-    mark_followup_reminded,
-    process_enquiry,
-    update_enquiry_status,
-)
 
 router = APIRouter(prefix="/api/v1", tags=["Admissions API"])
 
@@ -242,49 +235,37 @@ async def activate_student_account(ia: str, token: str):
             }
 
 
-# --- Enquiry Endpoints ---
+# --- Pre-payment Enquiry Endpoints (Permanently Disabled in Payment-First Architecture) ---
 @router.post("/enquiries", dependencies=[Depends(require_api_key)])
-async def create_or_update_enquiry(body: EnquiryIn):
-    try:
-        result = process_enquiry(body.model_dump())
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    settings = get_settings()
-    result["geniecampus"] = {
-        "mode": settings.geniecampus_mode,
-        "read_only": True,
-        "status": "skipped_read_only",
-        "detail": "GenieCampus is authoritative; outbound enquiry writes are disabled.",
-    }
-    return result
+async def create_or_update_enquiry_disabled():
+    raise HTTPException(
+        status_code=410,
+        detail="Pre-payment enquiry automation is permanently disabled. System is payment-first.",
+    )
 
 
 @router.get("/enquiries/followups", dependencies=[Depends(require_api_key_or_user)])
-async def get_followups():
-    return {"followups": list_pending_followups()}
+async def get_followups_disabled():
+    raise HTTPException(
+        status_code=410,
+        detail="Enquiry follow-up automation is permanently disabled. System is payment-first.",
+    )
 
 
 @router.patch("/enquiries/{enquiry_id}/status", dependencies=[Depends(require_api_key_or_user)])
-async def patch_enquiry_status(enquiry_id: str, body: EnquiryStatusUpdateIn):
-    try:
-        return update_enquiry_status(
-            enquiry_id=enquiry_id,
-            followup_status=body.followup_status,
-            next_followup_at=body.next_followup_at,
-            assigned_counselor=body.assigned_counselor,
-            notes=body.notes,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+async def patch_enquiry_status_disabled(enquiry_id: str):
+    raise HTTPException(
+        status_code=410,
+        detail="Enquiry status automation is permanently disabled. System is payment-first.",
+    )
 
 
 @router.post("/enquiries/followups/{enquiry_id}/mark-reminded", dependencies=[Depends(require_api_key)])
-async def mark_enquiry_reminded(enquiry_id: str):
-    mark_followup_reminded(enquiry_id)
-    return {"status": "marked_reminded", "enquiry_id": enquiry_id}
+async def mark_enquiry_reminded_disabled(enquiry_id: str):
+    raise HTTPException(
+        status_code=410,
+        detail="Enquiry follow-up reminders are permanently disabled. System is payment-first.",
+    )
 
 
 @router.get("/groups/lookup", dependencies=[Depends(require_api_key_or_user)])
@@ -568,23 +549,21 @@ async def update_onboarding_status(ia_number: str, status_value: str):
             return row
 
 
-# --- Fee Reminders ---
+# --- Fee Reminders (Permanently Disabled in Payment-First Architecture) ---
 @router.get("/reminders/due", dependencies=[Depends(require_api_key)])
-async def fetch_due_reminders():
-    settings = get_settings()
-    due = get_due_reminders(settings.reminder_days_before_due, settings.reminder_overdue_interval_days)
-    return {"count": len(due), "students": due}
+async def fetch_due_reminders_disabled():
+    raise HTTPException(
+        status_code=410,
+        detail="WhatsApp fee reminder automation is permanently disabled.",
+    )
 
 
 @router.post("/reminders/{ia_number}/mark-sent", dependencies=[Depends(require_api_key)])
-async def mark_reminder_sent(ia_number: str, reminder_type: str):
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE students SET last_reminder_sent_at = NOW(), last_reminder_type = %s WHERE ia_number = %s",
-                (reminder_type, ia_number),
-            )
-    return {"status": "marked", "ia_number": ia_number}
+async def mark_reminder_sent_disabled(ia_number: str):
+    raise HTTPException(
+        status_code=410,
+        detail="WhatsApp fee reminder automation is permanently disabled.",
+    )
 
 
 # --- Logs & Dashboard Metrics ---
@@ -613,60 +592,115 @@ async def write_automation_log(body: LogEventIn):
 
 @router.get("/dashboard/overview", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
 async def dashboard_overview(period: str = "monthly"):
+    real_filter = (
+        "demo_run_id IS NULL "
+        "AND ia_number NOT LIKE 'IA-TEST%' "
+        "AND ia_number NOT LIKE 'IA-DUMMY%' "
+        "AND ia_number NOT LIKE 'IA64278%' "
+        "AND ia_number NOT LIKE 'IA74278%'"
+    )
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT COUNT(*) AS total,
-                       COUNT(*) FILTER (WHERE enquiry_date::date = CURRENT_DATE) AS todays,
-                       COUNT(*) FILTER (WHERE followup_status IN ('New', 'Follow-up', 'Interested')) AS pending,
-                       COUNT(*) FILTER (WHERE followup_status = 'Pending payment') AS pending_adm,
-                       COUNT(*) FILTER (WHERE followup_status = 'Converted') AS converted
-                FROM enquiries
-                WHERE demo_run_id IS NULL
-                """
-            )
-            enq = cur.fetchone()
-            cur.execute(
-                """
-                SELECT COUNT(*) AS confirmed,
+                f"""
+                SELECT COUNT(*) AS total_students,
+                       COALESCE(SUM(agreed_fee), 0) AS total_agreed_fees,
                        COALESCE(SUM(paid_amount), 0) AS total_collected,
                        COALESCE(SUM(balance_fee), 0) AS total_outstanding,
+                       COUNT(*) FILTER (WHERE paid_amount >= agreed_fee AND agreed_fee > 0) AS paid_students,
+                       COUNT(*) FILTER (WHERE paid_amount > 0 AND paid_amount < agreed_fee) AS partially_paid_students,
+                       COUNT(*) FILTER (WHERE paid_amount <= 0) AS unpaid_students,
                        COUNT(*) FILTER (WHERE balance_fee > 0 AND next_due_date >= CURRENT_DATE AND next_due_date <= CURRENT_DATE + INTERVAL '30 days') AS upcoming_due,
                        COUNT(*) FILTER (WHERE balance_fee > 0 AND next_due_date < CURRENT_DATE) AS overdue,
-                       COUNT(*) FILTER (WHERE gimbooks_invoice_no IS NULL) AS pending_inv_students,
+                       COUNT(*) FILTER (WHERE paid_amount > 0 AND documind_receipt_no IS NULL) AS pending_receipt_students,
                        COUNT(*) FILTER (WHERE onboarding_status != 'Completed') AS onboarding_attention,
                        COUNT(*) FILTER (WHERE balance_fee > 0) AS pending_payments_count
                 FROM students
-                WHERE demo_run_id IS NULL
+                WHERE {real_filter}
                 """
             )
             stu = cur.fetchone()
+            cur.execute(
+                f"SELECT COUNT(*) AS test_count FROM students WHERE NOT ({real_filter})"
+            )
+            test_count = cur.fetchone()["test_count"]
             cur.execute("SELECT COUNT(*) AS failed FROM automation_logs WHERE status = 'error' AND demo_run_id IS NULL")
             logs = cur.fetchone()
             cur.execute(
                 """
-                SELECT ia_number, admission_date, student_name, parent_name, class_grade, board,
-                       agreed_fee, paid_amount, balance_fee, payment_status, onboarding_status,
-                       documind_document_id, documind_receipt_no, receipt_pdf_url,
-                       gimbooks_invoice_no, next_due_date
-                FROM students
-                WHERE demo_run_id IS NULL
-                ORDER BY created_at DESC
+                SELECT COUNT(*) FILTER (WHERE receipt_verification_status ILIKE '%%pending verification%%') AS pending_verification,
+                       COUNT(*) FILTER (WHERE receipt_verification_status ILIKE '%%decreased%%') AS decreased_fee
+                FROM payment_first_fee_seen
+                """
+            )
+            pffs_counts = cur.fetchone()
+            cur.execute(
+                f"""
+                SELECT s.ia_number, s.admission_date, s.student_name, s.parent_name, s.class_grade, s.board,
+                       s.subjects, s.academic_year,
+                       s.agreed_fee, s.paid_amount, s.balance_fee, s.payment_status, s.onboarding_status,
+                       s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
+                       s.next_due_date,
+                       CASE
+                           WHEN s.balance_fee <= 0 AND s.agreed_fee > 0 THEN 'Fully Paid'
+                           WHEN s.next_due_date IS NULL THEN 'Not Scheduled'
+                           WHEN s.next_due_date < CURRENT_DATE THEN 'Overdue'
+                           WHEN s.next_due_date = CURRENT_DATE THEN 'Due Today'
+                           ELSE 'Upcoming'
+                       END AS due_status,
+                       CASE
+                           WHEN s.paid_amount <= 0 THEN 'Not Paid'
+                           WHEN s.balance_fee <= 0 AND s.agreed_fee > 0 THEN 'Fully Paid'
+                           ELSE 'Partially Paid'
+                       END AS payment_status_label
+                FROM students s
+                WHERE {real_filter}
+                ORDER BY s.updated_at DESC
                 LIMIT 200
                 """
             )
             students = cur.fetchall()
             cur.execute(
-                "SELECT id, workflow_name, ia_number, status, error_message, retry_count, created_at FROM automation_logs WHERE demo_run_id IS NULL ORDER BY created_at DESC LIMIT 100"
+                f"""
+                SELECT ia_number, student_name, class_grade, board, agreed_fee, paid_amount, balance_fee, next_due_date,
+                       CASE WHEN next_due_date < CURRENT_DATE THEN 'Overdue' ELSE 'Upcoming' END AS due_status
+                FROM students
+                WHERE {real_filter} AND balance_fee > 0
+                ORDER BY next_due_date ASC NULLS LAST
+                LIMIT 25
+                """
             )
-            recent_logs = cur.fetchall()
+            upcoming_dues = cur.fetchall()
             cur.execute(
-                "SELECT ia_number, recipient_phone_masked, template_name, status, created_at FROM whatsapp_messages_log WHERE demo_run_id IS NULL ORDER BY created_at DESC LIMIT 100"
+                """
+                SELECT pffs.roll_no, s.student_name, pffs.remote_fee_id AS fee_id,
+                       pffs.previous_fee_paid::float AS previous_fee_paid,
+                       pffs.fee_paid::float AS last_seen_fee_paid,
+                       pffs.receipt_verification_status AS last_verified_status, pffs.updated_at
+                FROM payment_first_fee_seen pffs
+                LEFT JOIN students s ON s.ia_number = pffs.roll_no
+                WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                ORDER BY pffs.updated_at DESC
+                LIMIT 50
+                """
             )
-            wa_logs = cur.fetchall()
+            pending_verifications = cur.fetchall()
             cur.execute(
-                "SELECT ia_number, transaction_ref, installment_no, amount, payment_method, documind_document_id, documind_receipt_no, receipt_pdf_url, gimbooks_invoice_no, payment_date FROM payments WHERE demo_run_id IS NULL ORDER BY payment_date DESC LIMIT 200"
+                """
+                SELECT p.ia_number, s.student_name, p.transaction_ref, p.installment_no,
+                       p.amount, p.payment_method, p.documind_document_id, p.documind_receipt_no,
+                       p.receipt_pdf_url, p.payment_date
+                FROM payments p
+                LEFT JOIN students s ON s.ia_number = p.ia_number
+                WHERE p.demo_run_id IS NULL
+                  AND p.ia_number NOT LIKE 'IA-TEST%'
+                  AND p.ia_number NOT LIKE 'IA-DUMMY%'
+                  AND p.ia_number NOT LIKE 'IA64278%'
+                  AND p.ia_number NOT LIKE 'IA74278%'
+                ORDER BY p.payment_date DESC
+                LIMIT 50
+                """
             )
             payments = [{**p, "amount": float(p["amount"])} for p in cur.fetchall()]
             cur.execute(
@@ -678,16 +712,16 @@ async def dashboard_overview(period: str = "monthly"):
                 """
             )
             bq_count = cur.fetchone()["pending_bq"]
-            pending_invoices = max(stu["pending_inv_students"], bq_count)
+            pending_receipts = max(stu["pending_receipt_students"], bq_count)
 
             if period == "yearly":
                 cur.execute(
-                    """
+                    f"""
                     SELECT TO_CHAR(admission_date, 'YYYY') AS month,
                            COUNT(*) AS admissions,
                            COALESCE(SUM(paid_amount), 0)::float AS collected
                     FROM students
-                    WHERE demo_run_id IS NULL
+                    WHERE {real_filter}
                     GROUP BY TO_CHAR(admission_date, 'YYYY')
                     ORDER BY 1 ASC
                     LIMIT 10
@@ -695,12 +729,12 @@ async def dashboard_overview(period: str = "monthly"):
                 )
             else:
                 cur.execute(
-                    """
+                    f"""
                     SELECT TO_CHAR(admission_date, 'Mon YYYY') AS month,
                            COUNT(*) AS admissions,
                            COALESCE(SUM(paid_amount), 0)::float AS collected
                     FROM students
-                    WHERE demo_run_id IS NULL
+                    WHERE {real_filter}
                     GROUP BY TO_CHAR(admission_date, 'Mon YYYY'), DATE_TRUNC('month', admission_date)
                     ORDER BY DATE_TRUNC('month', admission_date) ASC
                     LIMIT 12
@@ -708,131 +742,62 @@ async def dashboard_overview(period: str = "monthly"):
                 )
             monthly = cur.fetchall()
             settings = get_settings()
+            from services.payment_first_sync_service import get_payment_sync_state
             return {
                 "metrics": {
-                    "total_enquiries": enq["total"],
-                    "todays_enquiries": enq["todays"],
-                    "pending_followups": enq["pending"],
-                    "pending_admissions": enq["pending_adm"],
-                    "confirmed_admissions": stu["confirmed"],
-                    "total_students": stu["confirmed"],
+                    "total_students": stu["total_students"],
+                    "confirmed_admissions": stu["total_students"],
+                    "paid_students": stu["paid_students"],
+                    "partially_paid_students": stu["partially_paid_students"],
+                    "unpaid_students": stu["unpaid_students"],
+                    "total_agreed_fees": float(stu["total_agreed_fees"]),
                     "total_collected": float(stu["total_collected"]),
                     "total_outstanding": float(stu["total_outstanding"]),
                     "upcoming_payments": stu["upcoming_due"],
                     "overdue_payments": stu["overdue"],
                     "failed_workflows": logs["failed"],
-                    "pending_invoices": pending_invoices,
+                    "pending_receipts": pending_receipts,
+                    "pending_invoices": pending_receipts,
+                    "pending_verifications": pffs_counts["pending_verification"] or 0,
+                    "decreased_fee_alerts": pffs_counts["decreased_fee"] or 0,
+                    "test_records_excluded": test_count,
                 },
                 "todays_tasks": {
-                    "pending_followups": enq["pending"],
                     "pending_payments": stu["pending_payments_count"],
-                    "pending_invoices": pending_invoices,
+                    "pending_receipts": pending_receipts,
+                    "pending_verifications": pffs_counts["pending_verification"] or 0,
                     "admissions_attention": stu["onboarding_attention"],
                     "failed_operations": logs["failed"],
                 },
                 "charts": {
                     "monthly": monthly,
-                    "funnel": [
-                        {"stage": "Enquiries", "count": enq["total"]},
-                        {"stage": "In Follow-up", "count": enq["pending"] + enq["pending_adm"] + enq["converted"]},
-                        {"stage": "Converted", "count": enq["converted"]},
-                        {"stage": "Confirmed", "count": stu["confirmed"]},
-                    ],
                 },
                 "integration_modes": {
                     "geniecampus": settings.geniecampus_mode,
+                    "payment_sync_enabled": settings.geniecampus_payment_sync_enabled,
+                    "payment_test_only": settings.geniecampus_payment_test_only,
                     "documind": settings.documind_mode,
-                    "google_sheets": settings.google_sheets_mode,
+                    "documind_mock": settings.documind_academy_mock_mode,
                     "whatsapp": settings.whatsapp_mode,
-                    "unofficial_wa_enabled": settings.enable_unofficial_wa,
+                    "whatsapp_send_enabled": settings.whatsapp_send_enabled,
                     "test_mode": settings.test_mode,
                 },
+                "sync_state": get_payment_sync_state(),
                 "students": students,
+                "upcoming_dues": upcoming_dues,
+                "pending_verifications": pending_verifications,
                 "payments": payments,
-                "automation_logs": recent_logs,
-                "whatsapp_logs": wa_logs,
             }
 
 
 @router.get("/demo/state", dependencies=[Depends(require_role("admin", "counselor"))])
-async def get_demo_state(demo_run_id: Optional[str] = None):
-    """Return isolated PostgreSQL state for the selected demonstration run."""
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            if demo_run_id:
-                cur.execute(
-                    "SELECT id, student_name, parent_name, parent_phone, class_grade, board, enquiry_source, followup_status, next_followup_at, whatsapp_consent, demo_run_id, updated_at FROM enquiries WHERE demo_run_id = %s ORDER BY updated_at DESC LIMIT 20",
-                    (demo_run_id,),
-                )
-                enquiries = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
-                cur.execute(
-                    "SELECT id, ia_number, admission_date, student_name, parent_name, class_grade, board, agreed_fee, paid_amount, balance_fee, total_terms, next_due_date, payment_status, onboarding_status, documind_document_id, documind_receipt_no, receipt_pdf_url, gimbooks_invoice_no, invoice_pdf_url, account_activated, demo_run_id FROM students WHERE demo_run_id = %s ORDER BY created_at DESC LIMIT 20",
-                    (demo_run_id,),
-                )
-                students = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
-                cur.execute(
-                    "SELECT tab_name, row_key, row_data, demo_run_id, updated_at FROM mock_sheets_rows WHERE demo_run_id = %s ORDER BY updated_at DESC LIMIT 50",
-                    (demo_run_id,),
-                )
-                sheets_rows = cur.fetchall()
-                cur.execute(
-                    "SELECT ia_number, recipient_phone_masked, template_name, message_type, status, demo_run_id, created_at FROM whatsapp_messages_log WHERE demo_run_id = %s ORDER BY created_at DESC LIMIT 30",
-                    (demo_run_id,),
-                )
-                wa_msgs = cur.fetchall()
-                cur.execute(
-                    "SELECT id, workflow_name, ia_number, status, error_message, retry_count, demo_run_id, created_at FROM automation_logs WHERE demo_run_id = %s ORDER BY created_at DESC LIMIT 30",
-                    (demo_run_id,),
-                )
-                logs = cur.fetchall()
-            else:
-                cur.execute(
-                    "SELECT id, student_name, parent_name, parent_phone, class_grade, board, enquiry_source, followup_status, next_followup_at, whatsapp_consent, demo_run_id, updated_at FROM enquiries WHERE demo_run_id IS NOT NULL ORDER BY updated_at DESC LIMIT 20"
-                )
-                enquiries = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
-                cur.execute(
-                    "SELECT id, ia_number, admission_date, student_name, parent_name, class_grade, board, agreed_fee, paid_amount, balance_fee, total_terms, next_due_date, payment_status, onboarding_status, documind_document_id, documind_receipt_no, receipt_pdf_url, gimbooks_invoice_no, invoice_pdf_url, account_activated, demo_run_id FROM students WHERE demo_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 20"
-                )
-                students = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
-                cur.execute(
-                    "SELECT tab_name, row_key, row_data, demo_run_id, updated_at FROM mock_sheets_rows WHERE demo_run_id IS NOT NULL ORDER BY updated_at DESC LIMIT 50"
-                )
-                sheets_rows = cur.fetchall()
-                cur.execute(
-                    "SELECT ia_number, recipient_phone_masked, template_name, message_type, status, demo_run_id, created_at FROM whatsapp_messages_log WHERE demo_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 30"
-                )
-                wa_msgs = cur.fetchall()
-                cur.execute(
-                    "SELECT id, workflow_name, ia_number, status, error_message, retry_count, demo_run_id, created_at FROM automation_logs WHERE demo_run_id IS NOT NULL ORDER BY created_at DESC LIMIT 30"
-                )
-                logs = cur.fetchall()
-
-            return {
-                "demo_run_id": demo_run_id,
-                "enquiries": enquiries,
-                "students": students,
-                "sheets_rows": sheets_rows,
-                "whatsapp_messages": wa_msgs,
-                "automation_logs": logs,
-            }
+async def get_demo_state_disabled(demo_run_id: Optional[str] = None):
+    raise HTTPException(status_code=410, detail="Demo Mode endpoints are permanently disabled for staff.")
 
 
 @router.post("/demo/trigger-n8n", dependencies=[Depends(require_role("admin", "counselor"))])
-async def trigger_n8n_demo(body: DemoTriggerIn):
-    """Forward a Demo Mode action to the active n8n webhook."""
-    import httpx
-    settings = get_settings()
-    if not settings.test_mode:
-        raise HTTPException(status_code=403, detail="Demo triggers are only allowed in TEST_MODE=true")
-    path = body.webhook_path.lstrip("/")
-    url = f"{settings.n8n_internal_url}/webhook/{path}"
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(url, json=body.payload)
-        try:
-            data = resp.json()
-        except Exception:
-            data = {"raw": resp.text}
-        return {"status_code": resp.status_code, "n8n_url": url, "response": data}
+async def trigger_n8n_demo_disabled():
+    raise HTTPException(status_code=410, detail="Demo Mode endpoints are permanently disabled for staff.")
 
 
 @router.post("/logs/{log_id}/retry", dependencies=[Depends(require_role("admin"))])
@@ -927,16 +892,8 @@ async def geniecampus_lookup_student(student_id: Optional[str] = None, mobile: O
 
 
 @router.get("/geniecampus/enquiries", dependencies=[Depends(require_api_key_or_user)])
-async def geniecampus_lookup_enquiries(
-    enquiry_id: Optional[str] = None,
-    q: Optional[str] = None,
-    status_filter: Optional[str] = None,
-    mobile: Optional[str] = None,
-    limit: int = 20,
-):
-    return await GenieCampusClient().lookup_enquiry(
-        enquiry_id=enquiry_id, q=q, status=status_filter, mobile=mobile, limit=limit
-    )
+async def geniecampus_lookup_enquiries_disabled():
+    raise HTTPException(status_code=410, detail="Pre-payment enquiry lookup is permanently disabled.")
 
 
 @router.get("/geniecampus/students/{student_id}/fees", dependencies=[Depends(require_api_key_or_user)])
@@ -947,3 +904,171 @@ async def geniecampus_lookup_fees(student_id: str):
 @router.get("/geniecampus/students/{student_id}/payments", dependencies=[Depends(require_api_key_or_user)])
 async def geniecampus_lookup_payments(student_id: str):
     return await GenieCampusClient().lookup_payment_history(student_id)
+
+
+# --- Meta WhatsApp Cloud API Webhooks & Outbox ---
+@router.get("/webhooks/whatsapp")
+async def verify_whatsapp_webhook_challenge(request: Request):
+    from fastapi.responses import PlainTextResponse
+    settings = get_settings()
+    params = request.query_params
+    mode = params.get("hub.mode")
+    token = params.get("hub.verify_token")
+    challenge = params.get("hub.challenge", "")
+    expected_token = settings.whatsapp_webhook_verify_token or settings.whatsapp_verify_token
+    if mode == "subscribe" and expected_token and token and token == expected_token:
+        return PlainTextResponse(content=challenge, status_code=200)
+    raise HTTPException(status_code=403, detail="Webhook verification failed")
+
+
+@router.post("/webhooks/whatsapp")
+async def receive_whatsapp_webhook(
+    request: Request,
+    x_hub_signature_256: Optional[str] = Header(default=None),
+):
+    from api.security import mask_pii_payload, normalize_indian_phone, verify_meta_whatsapp_signature
+    client_ip = request.client.host if request.client else "unknown"
+    check_webhook_rate_limit(f"wa_webhook:{client_ip}")
+
+    raw_bytes = await request.body()
+    ok, reason = verify_meta_whatsapp_signature(raw_bytes, x_hub_signature_256)
+    if not ok:
+        raise HTTPException(status_code=401, detail=reason)
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    processed_statuses = 0
+    processed_opt_outs = 0
+    masked = mask_pii_payload(payload)
+
+    for entry in payload.get("entry") or []:
+        for change in entry.get("changes") or []:
+            val = change.get("value") or {}
+            # 1. Delivery & read status updates
+            for st in val.get("statuses") or []:
+                wamid = st.get("id")
+                status_val = st.get("status")
+                ts_val = str(st.get("timestamp") or "")
+                ev_key = f"st:{wamid}:{status_val}:{ts_val}"
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO whatsapp_webhook_events (event_key, wamid, status, raw_payload_masked) VALUES (%s, %s, %s, %s::jsonb) ON CONFLICT (event_key) DO NOTHING",
+                            (ev_key, wamid, status_val, json.dumps(masked, default=str)),
+                        )
+                        if cur.rowcount > 0 and wamid and status_val:
+                            mapped = {"sent": "api_accepted", "delivered": "delivered", "read": "read", "failed": "failed"}.get(status_val, status_val)
+                            err_msg = None
+                            if status_val == "failed":
+                                errs = st.get("errors") or []
+                                err_msg = json.dumps(errs)[:400] if errs else "Meta delivery failed"
+                            cur.execute(
+                                "UPDATE whatsapp_outbox SET status = %s, last_error = COALESCE(%s, last_error), updated_at = NOW() WHERE wamid = %s",
+                                (mapped, err_msg, wamid),
+                            )
+                            processed_statuses += 1
+
+            # 2. Incoming messages & opt-out keywords
+            for msg in val.get("messages") or []:
+                msg_id = msg.get("id")
+                from_raw = msg.get("from", "")
+                text_body = ((msg.get("text") or {}).get("body") or "").strip().upper()
+                ev_key = f"msg:{msg_id}"
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO whatsapp_webhook_events (event_key, wamid, status, raw_payload_masked) VALUES (%s, %s, 'inbound', %s::jsonb) ON CONFLICT (event_key) DO NOTHING",
+                            (ev_key, msg_id, json.dumps(masked, default=str)),
+                        )
+                        if cur.rowcount > 0 and text_body in ("STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT"):
+                            try:
+                                norm_phone = normalize_indian_phone(from_raw)
+                            except ValueError:
+                                norm_phone = f"+{from_raw.lstrip('+')}"
+                            cur.execute(
+                                """
+                                INSERT INTO whatsapp_consent_records (phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at)
+                                VALUES (%s, FALSE, TRUE, 'whatsapp_inbound_stop', NOW(), NOW())
+                                ON CONFLICT (phone) DO UPDATE SET consent_granted = FALSE, opt_out = TRUE, updated_at = NOW()
+                                """,
+                                (norm_phone,),
+                            )
+                            processed_opt_outs += 1
+
+    return {"status": "ok", "statuses_processed": processed_statuses, "opt_outs_processed": processed_opt_outs}
+
+
+@router.post("/whatsapp/outbox/{outbox_id}/retry", dependencies=[Depends(require_role("admin", "accountant"))])
+async def retry_whatsapp_outbox_item(outbox_id: str):
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM whatsapp_outbox WHERE id = %s LIMIT 1", (outbox_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Outbox item not found")
+            if row["status"] in ("delivered", "read"):
+                return {"status": "already_delivered", "outbox_id": outbox_id}
+            cur.execute(
+                "UPDATE whatsapp_outbox SET status = 'pending', retry_count = retry_count + 1, next_retry_at = NULL, updated_at = NOW() WHERE id = %s",
+                (outbox_id,),
+            )
+    return {"status": "queued_for_retry", "outbox_id": outbox_id}
+
+
+class WhatsAppSendTestIn(BaseModel):
+    to_phone: str
+    template_name: str = "enquiry_ack"
+    body_params: list[str] = Field(default_factory=lambda: ["Test Parent", "Test Student", "Class 10 CBSE"])
+    confirm_send: bool = False
+
+
+@router.post("/whatsapp/send-test", dependencies=[Depends(require_role("admin"))])
+async def send_whatsapp_test_message(body: WhatsAppSendTestIn, user: dict = Depends(require_role("admin"))):
+    if not body.confirm_send:
+        raise HTTPException(status_code=400, detail="Explicit administrator confirmation (confirm_send=true) is required.")
+    wa = WhatsAppClient()
+    res = await wa.send_template_message(
+        to_phone=body.to_phone,
+        template_name=body.template_name,
+        body_params=body.body_params,
+        consent_granted=True,
+        idempotency_key=f"admin-test:{body.template_name}:{int(datetime.now(timezone.utc).timestamp())}",
+    )
+    _write_audit(user["username"], user["role"], "whatsapp_send_test", body.template_name, details={"status": res.get("status")})
+    return res
+
+
+class ContactSyncIn(BaseModel):
+    name: str
+    phone: str
+    enquiry_id: Optional[str] = None
+
+
+@router.post("/contacts/sync", dependencies=[Depends(require_api_key_or_user)])
+async def sync_contact_to_google_contacts(body: ContactSyncIn):
+    from integrations.google_contacts import GoogleContactsClient
+    return await GoogleContactsClient().sync_contact(
+        name=body.name,
+        raw_phone=body.phone,
+        enquiry_id=body.enquiry_id,
+    )
+
+
+@router.get("/enquiries/railway-sync-status", dependencies=[Depends(require_api_key_or_user)])
+async def get_railway_enquiry_sync_status_disabled():
+    raise HTTPException(status_code=410, detail="Old enquiry polling is permanently disabled.")
+
+
+@router.get("/payments/railway-sync-status", dependencies=[Depends(require_api_key_or_user)])
+async def get_payment_first_sync_status():
+    from services.payment_first_sync_service import get_payment_sync_state
+    settings = get_settings()
+    return {
+        "sync_enabled": settings.geniecampus_payment_sync_enabled,
+        "test_only": settings.geniecampus_payment_test_only,
+        "poll_interval_seconds": settings.geniecampus_payment_sync_interval_seconds,
+        "state": get_payment_sync_state(),
+    }

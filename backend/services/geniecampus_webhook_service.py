@@ -42,6 +42,8 @@ APPROVED_EVENT_TYPES = {
     "student.account_activated",
     "payment.installment_received",
     "payment.full_payment_completed",
+    "fee.due_date_updated",
+    "fee.reminder_notification",
 }
 
 
@@ -150,88 +152,12 @@ async def process_geniecampus_webhook_event(
     summary: dict[str, Any] = {"event_id": event_id, "event_type": event_type, "read_only_geniecampus": True}
     try:
         if event_type in ("enquiry.created", "enquiry.updated", "enquiry.status_updated"):
-            enq = enquiry_obj or data
-            class_grade, board = _parse_class_board(enq.get("class_board", "Class 12 - CBSE"))
-            mobile = enq.get("mobile_number") or enq.get("parent_mobile") or enq.get("phone")
-            consent_granted = enq.get("whatsapp_messaging_consent") is True
-            local_res = process_enquiry({
-                "student_name": enq.get("student_name") or "Unknown Student",
-                "parent_name": enq.get("parent_name") or enq.get("student_name") or "Parent",
-                "parent_phone": mobile,
-                "student_phone": enq.get("secondary_contact"),
-                "class_grade": class_grade,
-                "board": board,
-                "subjects": enq.get("subjects") if isinstance(enq.get("subjects"), list) else [],
-                "source": "GenieCampus Webhook",
-                "external_lead_id": enquiry_id or event_id,
-                "whatsapp_consent": consent_granted,
-                "notes": f"Synced from GenieCampus event {event_type} ({event_id})",
+            summary.update({
+                "status": "ignored_payment_first_workflow",
+                "detail": "Pre-payment enquiry automation is disabled; workflow starts only after first confirmed payment.",
+                "contact_sync": {"status": "disabled_payment_first_workflow"},
+                "whatsapp": {"status": "disabled_per_simplified_workflow"},
             })
-            if event_type == "enquiry.status_updated" and enq.get("status"):
-                try:
-                    update_enquiry_status(
-                        enquiry_id=local_res["enquiry"]["id"],
-                        followup_status=str(enq["status"]),
-                        notes=enq.get("comment") or enq.get("reason"),
-                    )
-                except Exception:
-                    pass
-
-            with get_db_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO geniecampus_enquiry_snapshots (enquiry_id, student_name, class_board, status, last_event_id, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, NOW())
-                        ON CONFLICT (enquiry_id) DO UPDATE
-                            SET student_name = EXCLUDED.student_name,
-                                class_board = EXCLUDED.class_board,
-                                status = EXCLUDED.status,
-                                last_event_id = EXCLUDED.last_event_id,
-                                updated_at = NOW()
-                        """,
-                        (str(enquiry_id or local_res["enquiry"]["id"]), local_res["enquiry"]["student_name"], f"Class {class_grade} - {board}", enq.get("status") or "Pending", event_id),
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO geniecampus_reconciliation_state (entity_type, entity_key, sync_status, detail, last_synced_at)
-                        VALUES ('enquiry', %s, 'synced', %s::jsonb, NOW())
-                        ON CONFLICT (entity_type, entity_key) DO UPDATE
-                            SET sync_status = 'synced', detail = EXCLUDED.detail, last_synced_at = NOW()
-                        """,
-                        (str(enquiry_id or local_res["enquiry"]["id"]), json.dumps({"event_id": event_id})),
-                    )
-
-            enq_sheet_key = str(enquiry_id or local_res["enquiry"]["id"])
-            sheets_res = _sync_sheet_safe(
-                "Enquiries",
-                {
-                    "Enquiry_ID": enq_sheet_key,
-                    "Enquiry_Date": datetime.now(timezone.utc).date().isoformat(),
-                    "Student_Name": local_res["enquiry"]["student_name"],
-                    "Parent_Name": local_res["enquiry"]["parent_name"],
-                    "Parent_Phone": local_res["enquiry"]["parent_phone"],
-                    "Student_Phone": local_res["enquiry"].get("student_phone") or "",
-                    "Class_Grade": class_grade,
-                    "Board": board,
-                    "Subjects": ", ".join(enq.get("subjects") or []),
-                    "Enquiry_Source": "GenieCampus Webhook",
-                    "Status": enq.get("status") or "Pending",
-                    "WhatsApp_Consent": "Yes" if consent_granted else "Unavailable",
-                    "Last_Updated": datetime.now(timezone.utc).isoformat(),
-                },
-                row_key=enq_sheet_key,
-            )
-            if consent_granted:
-                wa_res = await WhatsAppClient().send_template_message(
-                    to_phone=local_res["enquiry"]["parent_phone"],
-                    template_name="enquiry_ack",
-                    body_params=[local_res["enquiry"]["student_name"], f"Class {class_grade} {board}"],
-                    consent_granted=True,
-                )
-            else:
-                wa_res = {"status": "skipped_no_authoritative_consent"}
-            summary.update({"enquiry_id": local_res["enquiry"]["id"], "sheets": sheets_res, "whatsapp": wa_res})
 
         elif event_type == "admission.confirmed":
             key_ref = ia_number or (f"ENQ-{enquiry_id}" if enquiry_id else event_id)
@@ -308,6 +234,35 @@ async def process_geniecampus_webhook_event(
                         (ia_number, data.get("student_name"), acct_status, event_id),
                     )
             summary.update({"ia_number": ia_number, "activation_status": acct_status})
+
+        elif event_type == "fee.due_date_updated":
+            if not ia_number:
+                raise ValueError("Missing student_id / ia_number in fee.due_date_updated")
+            new_due = data.get("next_due") or data.get("next_payment_due_date") or None
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE students SET next_due_date = %s, updated_at = NOW() WHERE ia_number = %s",
+                        (new_due, ia_number),
+                    )
+            summary.update({"ia_number": ia_number, "next_due_date": new_due, "status": "due_date_synced"})
+
+        elif event_type == "fee.reminder_notification":
+            if not ia_number:
+                raise ValueError("Missing student_id / ia_number in fee.reminder_notification")
+            rem_status = sanitize_text(str(data.get("notification_status") or "Sent via GenieCampus App"))
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO geniecampus_reconciliation_state (entity_type, entity_key, sync_status, detail, last_synced_at)
+                        VALUES ('fee_reminder', %s, %s, %s::jsonb, NOW())
+                        ON CONFLICT (entity_type, entity_key) DO UPDATE
+                            SET sync_status = EXCLUDED.sync_status, detail = EXCLUDED.detail, last_synced_at = NOW()
+                        """,
+                        (ia_number, rem_status, json.dumps({"event_id": event_id})),
+                    )
+            summary.update({"ia_number": ia_number, "reminder_status": rem_status, "whatsapp_fee_reminder": "disabled_handled_by_geniecampus"})
 
         elif event_type in ("payment.installment_received", "payment.full_payment_completed"):
             if not ia_number:
@@ -513,19 +468,67 @@ async def process_geniecampus_webhook_event(
             )
 
             consent_granted = data.get("whatsapp_messaging_consent") is True
-            if out_of_order_held:
+            group_key = f"{student_row['class_grade']}:{student_row['board']}"
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status, wamid FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s LIMIT 1",
+                        (ia_number, group_key),
+                    )
+                    existing_invite = cur.fetchone()
+                    cur.execute(
+                        "SELECT group_invite_link FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) AND active = TRUE LIMIT 1",
+                        (student_row["class_grade"], student_row["board"]),
+                    )
+                    grp_row = cur.fetchone()
+
+            if existing_invite and existing_invite["status"] == "sent":
+                wa_res = {"status": "skipped_already_invited", "group_key": group_key}
+            elif out_of_order_held:
                 wa_res = {"status": "held_awaiting_admission_confirmation"}
             elif not consent_granted:
                 wa_res = {"status": "skipped_no_authoritative_consent"}
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason) VALUES (%s, %s, 'skipped', 'missing_consent') ON CONFLICT (ia_number, group_key) DO NOTHING",
+                            (ia_number, group_key),
+                        )
+            elif not grp_row or not grp_row.get("group_invite_link"):
+                wa_res = {"status": "skipped_missing_group_link", "group_key": group_key}
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason) VALUES (%s, %s, 'skipped', 'missing_group_link') ON CONFLICT (ia_number, group_key) DO NOTHING",
+                            (ia_number, group_key),
+                        )
             else:
                 wa_res = await WhatsAppClient().send_template_message(
                     to_phone=student_row["parent_phone"],
-                    template_name="installment_receipt",
-                    body_params=[student_row["student_name"], ia_number, str(paid_amt), receipt_no or "Pending"],
+                    template_name="class_group_invitation",
+                    body_params=[
+                        student_row["parent_name"],
+                        f"Class {student_row['class_grade']} {student_row['board']}",
+                        student_row["student_name"],
+                        ia_number,
+                        grp_row["group_invite_link"],
+                    ],
                     consent_granted=True,
-                    document_url=pdf_url or None,
-                    document_filename=f"{receipt_no}.pdf" if receipt_no else None,
+                    ia_number=ia_number,
+                    idempotency_key=f"group-invite:{ia_number}:{group_key}",
                 )
+                inv_status = "sent" if wa_res.get("status") in ("sent", "api_accepted") else wa_res.get("status", "skipped")
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason, wamid)
+                            VALUES (%s, %s, %s, %s, %s)
+                            ON CONFLICT (ia_number, group_key) DO UPDATE
+                                SET status = EXCLUDED.status, wamid = COALESCE(EXCLUDED.wamid, whatsapp_group_invite_log.wamid)
+                            """,
+                            (ia_number, group_key, inv_status, None if inv_status == "sent" else inv_status, wa_res.get("message_id")),
+                        )
 
             summary.update({
                 "ia_number": ia_number,

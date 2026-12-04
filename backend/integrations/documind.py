@@ -38,8 +38,10 @@ class DocuMindClient:
 
         for attempt in range(3):
             try:
-                async with httpx.AsyncClient(timeout=45.0) as client:
+                async with httpx.AsyncClient(timeout=90.0) as client:
                     resp = await client.request(method, url, json=json_body, headers=headers)
+                if resp.status_code in (401, 403):
+                    return resp
                 if resp.status_code >= 500 and attempt < 2:
                     await asyncio.sleep(2 ** attempt)
                     continue

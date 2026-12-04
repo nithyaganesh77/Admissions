@@ -12,3 +12,7 @@ ALTER TABLE billing_queue ADD COLUMN IF NOT EXISTS documind_document_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_queue_tx_ref_unique
     ON billing_queue (transaction_ref)
     WHERE transaction_ref IS NOT NULL;
+
+ALTER TABLE billing_queue DROP CONSTRAINT IF EXISTS billing_queue_status_check;
+ALTER TABLE billing_queue ADD CONSTRAINT billing_queue_status_check
+    CHECK (status IN ('Pending', 'Completed', 'Failed', 'Cancelled', 'Pending Retry', 'Paused (Invalid Credentials)', 'Requires Manual Correction'));

@@ -44,6 +44,23 @@ class Settings(BaseSettings):
     geniecampus_app_url: str = "https://play.google.com/store/apps/details?id=com.geniecampus.app"
     geniecampus_portal_url: str = "https://portal.intellektacademy.example.com/activate"
 
+    # Railway Read-Only Enquiry Sync (disabled in payment-first workflow)
+    geniecampus_readonly_db_host: str = ""
+    geniecampus_readonly_db_port: int = 5432
+    geniecampus_readonly_db_name: str = "railway"
+    geniecampus_readonly_db_user: str = ""
+    geniecampus_readonly_db_password: str = ""
+    geniecampus_readonly_db_sslmode: str = "require"
+    geniecampus_readonly_sync_enabled: bool = False
+    geniecampus_readonly_sync_interval_seconds: int = 60
+
+    # Payment-First Railway Sync (controlled test-only allowlist by default)
+    geniecampus_payment_sync_enabled: bool = False
+    geniecampus_payment_sync_interval_seconds: int = 60
+    geniecampus_payment_test_only: bool = True
+    geniecampus_payment_allowed_roll_nos: str = ""
+    geniecampus_payment_allowed_payment_ids: str = ""
+
     documind_mode: str = "remote_test"
     documind_api_base_url: str = "https://automation-website-pyp9.onrender.com"
     documind_academy_api_key: str = ""
@@ -54,12 +71,22 @@ class Settings(BaseSettings):
     google_service_account_json_path: str = "/app/credentials/google-service-account.json"
     google_apps_script_url: str = ""
     google_apps_script_secret: str = ""
+    google_contacts_mode: str = "mock"
+    google_contacts_token: str = ""
+    google_contacts_client_id: str = ""
+    google_contacts_client_secret: str = ""
+    google_contacts_refresh_token: str = ""
 
     whatsapp_mode: str = "mock"
-    whatsapp_api_version: str = "v21.0"
+    whatsapp_api_version: str = "v22.0"
     whatsapp_phone_number_id: str = ""
+    whatsapp_business_account_id: str = ""
     whatsapp_access_token: str = ""
     whatsapp_verify_token: str = ""
+    whatsapp_webhook_verify_token: str = ""
+    whatsapp_app_secret: str = ""
+    whatsapp_test_recipients: str = ""
+    whatsapp_send_enabled: bool = False
     whatsapp_mock_url: str = "http://localhost:8000/mock/whatsapp"
 
     enable_unofficial_wa: bool = False

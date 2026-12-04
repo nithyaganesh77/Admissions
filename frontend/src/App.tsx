@@ -1,251 +1,156 @@
-import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, Loader2, Lock } from 'lucide-react';
+import React, { useState } from 'react';
+import { GraduationCap, Lock, User } from 'lucide-react';
 import { apiFetch } from './api';
-import { Layout } from './components/Layout';
-import { AdmissionsWizard } from './pages/AdmissionsWizard';
-import { DemoMode } from './pages/DemoMode';
-import { Enquiries } from './pages/Enquiries';
-import { Invoices } from './pages/Invoices';
-import { Overview } from './pages/Overview';
-import { Payments } from './pages/Payments';
-import { FollowUpsPage, NotificationsPage, ReportsPage, SettingsPage } from './pages/SecondaryPages';
-import { Students } from './pages/Students';
-import { WhatsAppPreview } from './pages/WhatsAppPreview';
-import { AuthUser, EnquiryItem, NavSection } from './types';
+import Layout from './components/Layout';
+import Overview from './pages/Overview';
+import Payments from './pages/Payments';
+import Receipts from './pages/Receipts';
+import Settings from './pages/Settings';
+import StudentDetails from './pages/StudentDetails';
+import Students from './pages/Students';
+import { AuthUser, NavSection } from './types';
 
-export function App() {
+export default function App() {
   const [user, setUser] = useState<AuthUser | null>(() => {
-    const saved = sessionStorage.getItem('ia_auth');
-    return saved ? JSON.parse(saved) : null;
+    try {
+      const saved = sessionStorage.getItem('ia_staff_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
   });
   const [section, setSection] = useState<NavSection>('overview');
-  const [darkMode, setDarkMode] = useState(false);
-  const [overview, setOverview] = useState<any>(null);
-  const [selectedIa, setSelectedIa] = useState<string | null>(null);
-  const [wizardEnquiry, setWizardEnquiry] = useState<EnquiryItem | null>(null);
+  const [selectedStudentIa, setSelectedStudentIa] = useState<string | null>(null);
 
-  const [period, setPeriod] = useState<'monthly' | 'yearly'>('monthly');
-  const [showPassword, setShowPassword] = useState(false);
-
-  // Login form state
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [loginErr, setLoginErr] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
-
-  const loadOverview = async (tok: string, p: 'monthly' | 'yearly' = period) => {
-    try {
-      const data = await apiFetch(`/dashboard/overview?period=${p}`, tok);
-      setOverview(data);
-    } catch {
-      setUser(null);
-      sessionStorage.removeItem('ia_auth');
-    }
-  };
-
-  useEffect(() => {
-    if (user?.token) {
-      loadOverview(user.token, period);
-    }
-  }, [user?.token, period]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAuthError(null);
     setLoggingIn(true);
-    setLoginErr(null);
     try {
-      const res = await apiFetch<any>('/auth/login', null, {
-        method: 'POST',
-        body: JSON.stringify({ username, password }),
-      });
-      const auth: AuthUser = { token: res.access_token, username: res.username, role: res.role };
-      sessionStorage.setItem('ia_auth', JSON.stringify(auth));
-      setUser(auth);
+      const data = await apiFetch<{ access_token: string; username: string; role: AuthUser['role'] }>(
+        '/auth/login',
+        null,
+        {
+          method: 'POST',
+          body: JSON.stringify({ username, password }),
+        }
+      );
+      const nextUser: AuthUser = {
+        token: data.access_token,
+        username: data.username,
+        role: data.role,
+      };
+      sessionStorage.setItem('ia_staff_user', JSON.stringify(nextUser));
+      setUser(nextUser);
       setSection('overview');
     } catch (err: any) {
-      setLoginErr(err.message || 'Invalid username or password');
+      setAuthError(err?.message || 'Sign in failed. Please check your username and password.');
     } finally {
       setLoggingIn(false);
     }
   };
 
   const handleLogout = () => {
-    sessionStorage.removeItem('ia_auth');
+    sessionStorage.removeItem('ia_staff_user');
     setUser(null);
-    setOverview(null);
+    setSelectedStudentIa(null);
+    setUsername('');
+    setPassword('');
+  };
+
+  const navigateTo = (next: NavSection) => {
+    setSection(next);
+    if (next !== 'students') {
+      setSelectedStudentIa(null);
+    }
+  };
+
+  const openStudentDetails = (iaNumber: string) => {
+    setSelectedStudentIa(iaNumber);
+    setSection('students');
   };
 
   if (!user) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
-        <form
-          onSubmit={handleLogin}
-          className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 shadow-sm space-y-5"
-        >
-          <div className="flex items-center gap-3">
-            <div className="h-11 w-11 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-lg">
-              IA
+      <div className="min-h-screen bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-slate-200 p-6 sm:p-8">
+          <div className="flex items-center gap-3 mb-6">
+            <div className="h-11 w-11 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-sm">
+              <GraduationCap className="h-6 w-6" />
             </div>
             <div>
-              <h1 className="text-lg font-bold">Intellekt Academy</h1>
-              <p className="text-xs text-slate-500">Admissions & Onboarding Console</p>
+              <h1 className="text-lg font-bold text-slate-900">Intellekt Academy</h1>
+              <p className="text-xs text-slate-500">Staff Admissions & Fee Portal</p>
             </div>
           </div>
 
-          {loginErr && (
-            <div className="p-3 rounded-xl bg-rose-50 text-rose-700 text-xs border border-rose-200">{loginErr}</div>
-          )}
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Username</label>
-            <input
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="admin / counselor / accountant"
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Password</label>
-            <div className="relative">
-              <input
-                type={showPassword ? 'text' : 'password'}
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter your password"
-                className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-              />
-              <button
-                type="button"
-                aria-label="Toggle password visibility"
-                onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"
-              >
-                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Username</label>
+              <div className="relative">
+                <User className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Enter staff username"
+                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
             </div>
-          </div>
 
-          <button
-            type="submit"
-            disabled={loggingIn}
-            className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-2"
-          >
-            {loggingIn ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
-            Sign In
-          </button>
-        </form>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
+              <div className="relative">
+                <Lock className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+
+            {authError && (
+              <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loggingIn}
+              className="w-full py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+            >
+              {loggingIn ? 'Signing in...' : 'Sign In'}
+            </button>
+          </form>
+        </div>
       </div>
     );
   }
 
-  const m = overview?.metrics || {};
-  const notifCount =
-    (m.overdue_payments > 0 ? 1 : 0) +
-    (m.pending_invoices > 0 ? 1 : 0) +
-    (m.failed_workflows > 0 ? 1 : 0);
-
   return (
-    <Layout
-      user={user}
-      active={section}
-      onNavigate={(s) => {
-        setSection(s);
-        if (s !== 'students') setSelectedIa(null);
-      }}
-      onLogout={handleLogout}
-      testMode={Boolean(overview?.integration_modes?.test_mode)}
-      darkMode={darkMode}
-      onToggleDark={() => setDarkMode(!darkMode)}
-      notificationCount={notifCount}
-    >
-      {section === 'overview' && (
-        <Overview
-          data={overview}
-          role={user.role}
-          period={period}
-          onChangePeriod={setPeriod}
-          onNavigate={setSection}
-          onOpenStudent={(ia) => {
-            setSelectedIa(ia);
-            setSection('students');
-          }}
-        />
+    <Layout user={user} active={section} onNavigate={navigateTo} onLogout={handleLogout}>
+      {section === 'overview' && <Overview user={user} onOpenStudent={openStudentDetails} onNavigate={navigateTo} />}
+      {section === 'students' && !selectedStudentIa && (
+        <Students user={user} onSelectStudent={openStudentDetails} />
       )}
-      {section === 'enquiries' && (
-        <Enquiries
-          token={user.token}
-          onStartAdmission={(eq) => {
-            setWizardEnquiry(eq);
-            setSection('admissions');
-          }}
-        />
+      {section === 'students' && selectedStudentIa && (
+        <StudentDetails user={user} iaNumber={selectedStudentIa} onBack={() => setSelectedStudentIa(null)} />
       )}
-      {section === 'admissions' && (
-        <AdmissionsWizard
-          token={user.token}
-          preselectedEnquiry={wizardEnquiry}
-          onNavigate={setSection}
-          onOpenStudent={(ia) => {
-            setSelectedIa(ia);
-            setSection('students');
-          }}
-        />
-      )}
-      {section === 'students' && (
-        <Students
-          token={user.token}
-          role={user.role}
-          students={overview?.students || []}
-          selectedIa={selectedIa}
-          onSelectIa={setSelectedIa}
-          onRecordPayment={(ia) => {
-            setSelectedIa(ia);
-            setSection('payments');
-          }}
-        />
-      )}
-      {section === 'payments' && (
-        <Payments
-          token={user.token}
-          students={overview?.students || []}
-          payments={overview?.payments || []}
-          preselectedIa={selectedIa}
-          onRefresh={() => loadOverview(user.token)}
-        />
-      )}
-      {section === 'invoices' && <Invoices token={user.token} />}
-      {section === 'whatsapp' && <WhatsAppPreview token={user.token} />}
-      {section === 'followups' && <FollowUpsPage token={user.token} />}
-      {section === 'reports' && <ReportsPage students={overview?.students || []} />}
-      {section === 'notifications' && <NotificationsPage data={overview} />}
-      {section === 'demo' && (
-        <DemoMode
-          token={user.token}
-          role={user.role}
-          onOpenStudent={(ia) => {
-            setSelectedIa(ia);
-            setSection('students');
-          }}
-          onRefresh={() => loadOverview(user.token)}
-        />
-      )}
-      {section === 'settings' && (
-        <SettingsPage
-          token={user.token}
-          role={user.role}
-          logs={overview?.automation_logs || []}
-          onRefresh={() => loadOverview(user.token)}
-        />
-      )}
+      {section === 'payments' && <Payments user={user} onOpenStudent={openStudentDetails} />}
+      {section === 'receipts' && <Receipts user={user} onOpenStudent={openStudentDetails} />}
+      {section === 'settings' && user.role === 'admin' && <Settings user={user} />}
     </Layout>
   );
 }
-
-export default App;

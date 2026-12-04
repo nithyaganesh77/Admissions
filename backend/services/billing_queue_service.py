@@ -19,12 +19,19 @@ from integrations.google_sheets import GoogleSheetsClient
 
 
 def _classify_error(exc: Exception) -> tuple[str, Optional[datetime], Optional[str]]:
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
-        return (
-            "Paused (Invalid Credentials)",
-            None,
-            f"HTTP {exc.response.status_code}: DocuMind API credentials invalid or revoked",
-        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code in (401, 403):
+            return (
+                "Paused (Invalid Credentials)",
+                None,
+                f"HTTP {exc.response.status_code}: DocuMind API credentials invalid or revoked",
+            )
+        if exc.response.status_code in (400, 404, 422):
+            return (
+                "Requires Manual Correction",
+                None,
+                f"HTTP {exc.response.status_code}: Permanent validation error — manual correction required",
+            )
     next_at = datetime.now(timezone.utc) + timedelta(minutes=5)
     return ("Pending Retry", next_at, None)
 
@@ -162,7 +169,7 @@ async def retry_billing_queue_item(queue_id: str) -> dict[str, Any]:
             "class_board": f"Class {item['class_grade']} - {item['board']}",
             "agreed_fee": float(item["agreed_fee"]),
             "amount_paid": float(item["amount_paid"]),
-            "total_paid_amount": float(item["total_paid_amount"]),
+            "total_paid_amount": max(float(item["agreed_fee"]) - float(item["balance_fee"]), float(item["amount_paid"])),
             "balance_fee": float(item["balance_fee"]),
             "installment_number": int(item.get("installment_number") or 1),
             "transaction_ref": tx_ref,
@@ -235,6 +242,12 @@ async def retry_billing_queue_item(queue_id: str) -> dict[str, Any]:
             },
             row_key=tx_ref,
         )
+    except Exception:
+        pass
+
+    try:
+        from services.payment_first_sync_service import resume_post_receipt_onboarding
+        await resume_post_receipt_onboarding(tx_ref, doc_id=doc_id, receipt_no=rec_no)
     except Exception:
         pass
 

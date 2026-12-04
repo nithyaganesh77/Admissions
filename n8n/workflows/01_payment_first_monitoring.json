@@ -1,0 +1,143 @@
+[
+  {
+    "id": "1ZtowR4VLv1ekWAq",
+    "name": "01_payment_first_monitoring",
+    "active": true,
+    "settings": {
+      "executionOrder": "v1",
+      "timezone": "Asia/Kolkata"
+    },
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 01 Payment-First Sync & Health Monitor\nPolls backend payment-first sync status on schedule or webhook.\nOld pre-payment enquiry polling, follow-ups, and WhatsApp acknowledgements have been permanently removed.",
+          "height": 140,
+          "width": 620
+        },
+        "id": "pf-note-1",
+        "name": "Sticky Note - Payment-First Monitor",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          180,
+          40
+        ]
+      },
+      {
+        "parameters": {
+          "rule": {
+            "interval": [
+              {
+                "field": "minutes",
+                "minutesInterval": 5
+              }
+            ]
+          }
+        },
+        "id": "pf-sched-1",
+        "name": "Every 5 Minutes Sync Health Check",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "typeVersion": 1.2,
+        "position": [
+          220,
+          240
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "GET",
+          "path": "payment-sync-status",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "pf-webhook-1",
+        "name": "Webhook Payment Sync Status",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          220,
+          420
+        ],
+        "webhookId": "payment-sync-status"
+      },
+      {
+        "parameters": {
+          "method": "GET",
+          "url": "={{ $env.BACKEND_INTERNAL_URL || 'http://backend:8000' }}/api/v1/payments/railway-sync-status",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-API-Key",
+                "value": "={{ $env.BACKEND_API_KEY }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 10000
+          }
+        },
+        "id": "pf-http-status",
+        "name": "Fetch Payment-First Sync Status",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          500,
+          320
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ $json }}",
+          "options": {
+            "responseCode": 200
+          }
+        },
+        "id": "pf-respond-1",
+        "name": "Respond Sync Status",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          760,
+          420
+        ]
+      }
+    ],
+    "connections": {
+      "Every 5 Minutes Sync Health Check": {
+        "main": [
+          [
+            {
+              "node": "Fetch Payment-First Sync Status",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Webhook Payment Sync Status": {
+        "main": [
+          [
+            {
+              "node": "Fetch Payment-First Sync Status",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Fetch Payment-First Sync Status": {
+        "main": [
+          [
+            {
+              "node": "Respond Sync Status",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  }
+]

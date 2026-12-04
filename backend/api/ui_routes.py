@@ -17,40 +17,135 @@ from services.mock_pdf import generate_mock_invoice_pdf
 ui_router = APIRouter(prefix="/api/v1", tags=["UI & Dashboard"])
 
 
-class DemoResetIn(BaseModel):
-    confirm: bool = False
+class GroupDirectoryIn(BaseModel):
+    board: str
+    class_grade: str
+    subject: str = "All"
+    batch: str = "26-27"
+    whatsapp_group_jid: str
+    group_invite_link: str
 
 
 @ui_router.get("/enquiries", dependencies=[Depends(require_role("admin", "counselor"))])
-async def list_enquiries(status: Optional[str] = None, q: Optional[str] = None):
+async def list_enquiries_disabled(status: Optional[str] = None, q: Optional[str] = None):
+    raise HTTPException(
+        status_code=410,
+        detail="Pre-payment enquiry listing is permanently disabled. System is payment-first.",
+    )
+
+
+@ui_router.get("/students", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
+async def list_students(
+    q: Optional[str] = None,
+    board: Optional[str] = None,
+    class_grade: Optional[str] = None,
+    subject: Optional[str] = None,
+    academic_year: Optional[str] = None,
+    payment_status: Optional[str] = None,
+    include_test: bool = False,
+    page: int = 1,
+    page_size: int = 25,
+):
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
+    offset = (page - 1) * page_size
+
+    conditions = ["s.demo_run_id IS NULL"]
+    params: list = []
+    if not include_test:
+        conditions.append(
+            "s.ia_number NOT LIKE 'IA-TEST%%' AND s.ia_number NOT LIKE 'IA-DUMMY%%' "
+            "AND s.ia_number NOT LIKE 'IA64278%%' AND s.ia_number NOT LIKE 'IA74278%%'"
+        )
+    if q:
+        conditions.append(
+            "(LOWER(s.student_name) LIKE %s OR LOWER(s.ia_number) LIKE %s OR LOWER(s.parent_name) LIKE %s OR s.parent_phone LIKE %s)"
+        )
+        ql = f"%{q.strip().lower()}%"
+        params.extend([ql, ql, ql, f"%{q.strip()}%"])
+    if board and board != "All":
+        conditions.append("LOWER(s.board) = LOWER(%s)")
+        params.append(board.strip())
+    if class_grade and class_grade != "All":
+        conditions.append("LOWER(s.class_grade) = LOWER(%s)")
+        params.append(class_grade.strip())
+    if subject and subject != "All":
+        conditions.append("LOWER(COALESCE(s.subjects, '')) LIKE %s")
+        params.append(f"%{subject.strip().lower()}%")
+    if academic_year and academic_year != "All":
+        conditions.append("LOWER(COALESCE(s.academic_year, '')) = LOWER(%s)")
+        params.append(academic_year.strip())
+    if payment_status and payment_status != "All":
+        if payment_status == "Paid":
+            conditions.append("s.balance_fee <= 0 AND s.agreed_fee > 0")
+        elif payment_status == "Partial":
+            conditions.append("s.paid_amount > 0 AND s.balance_fee > 0")
+        elif payment_status == "Unpaid":
+            conditions.append("s.paid_amount <= 0")
+        else:
+            conditions.append("LOWER(s.payment_status) = LOWER(%s)")
+            params.append(payment_status.strip())
+
+    where_sql = " AND ".join(conditions)
     with get_db_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) AS cnt FROM students s WHERE {where_sql}", tuple(params))
+            total = cur.fetchone()["cnt"]
+
             cur.execute(
-                """
-                SELECT id, student_name, parent_name, parent_phone, student_phone,
-                       class_grade, board, subjects, enquiry_source, enquiry_date,
-                       followup_status, next_followup_at, assigned_counselor,
-                       whatsapp_consent, interaction_history, demo_run_id, updated_at
-                FROM enquiries
-                WHERE demo_run_id IS NULL
-                ORDER BY updated_at DESC
-                LIMIT 250
-                """
+                f"""
+                SELECT s.ia_number, s.admission_date, s.student_name, s.parent_name, s.parent_phone,
+                       s.class_grade, s.board, s.subjects, s.academic_year,
+                       s.agreed_fee::float AS agreed_fee, s.paid_amount::float AS paid_amount,
+                       s.balance_fee::float AS balance_fee, s.next_due_date, s.payment_status,
+                       s.onboarding_status, s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
+                       s.whatsapp_consent, s.updated_at,
+                       COALESCE(gc.sync_status, 'pending') AS contact_sync_status,
+                       gc.contact_name AS contact_display_name,
+                       (
+                           SELECT wo.status FROM whatsapp_outbox wo
+                           WHERE wo.ia_number = s.ia_number
+                           ORDER BY wo.created_at DESC LIMIT 1
+                       ) AS whatsapp_invite_status,
+                       (
+                           SELECT pffs.receipt_verification_status FROM payment_first_fee_seen pffs
+                           WHERE pffs.roll_no = s.ia_number
+                           ORDER BY pffs.updated_at DESC LIMIT 1
+                       ) AS fee_verification_status
+                FROM students s
+                LEFT JOIN google_contacts_sync gc
+                  ON RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(gc.phone, '[^0-9]', '', 'g'), 10)
+                WHERE {where_sql}
+                ORDER BY s.updated_at DESC
+                LIMIT %s OFFSET %s
+                """,
+                tuple([*params, page_size, offset]),
             )
-            rows = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
-            if status and status != "All":
-                rows = [r for r in rows if r["followup_status"] == status]
-            if q:
-                ql = q.lower()
-                rows = [
-                    r for r in rows
-                    if ql in r["student_name"].lower()
-                    or ql in r["parent_name"].lower()
-                    or ql in r["parent_phone"].lower()
-                ]
+            rows = cur.fetchall()
             for r in rows:
-                r["parent_phone_masked"] = mask_phone(r["parent_phone"])
-            return {"enquiries": rows}
+                r["parent_phone_masked"] = mask_phone(r.pop("parent_phone", ""))
+                r["is_test_record"] = r["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
+
+            cur.execute(
+                "SELECT DISTINCT board FROM students WHERE demo_run_id IS NULL AND board IS NOT NULL ORDER BY board"
+            )
+            boards = [r["board"] for r in cur.fetchall()]
+            cur.execute(
+                "SELECT DISTINCT class_grade FROM students WHERE demo_run_id IS NULL AND class_grade IS NOT NULL ORDER BY class_grade"
+            )
+            classes = [r["class_grade"] for r in cur.fetchall()]
+            cur.execute(
+                "SELECT DISTINCT academic_year FROM students WHERE demo_run_id IS NULL AND academic_year IS NOT NULL AND academic_year != '' ORDER BY academic_year DESC"
+            )
+            years = [r["academic_year"] for r in cur.fetchall()]
+
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": rows,
+        "filters": {"boards": boards, "classes": classes, "academic_years": years},
+    }
 
 
 @ui_router.get("/students/{ia_number}", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
@@ -81,10 +176,34 @@ async def get_student_profile(ia_number: str):
             logs = cur.fetchall()
 
             cur.execute(
-                "SELECT whatsapp_group_jid, group_invite_link FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) LIMIT 1",
+                "SELECT whatsapp_group_jid, group_invite_link, subject, batch FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) LIMIT 1",
                 (stu["class_grade"], stu["board"]),
             )
             grp = cur.fetchone()
+
+            cur.execute(
+                "SELECT contact_name AS contact_display_name, resource_name AS google_resource_name, sync_status, synced_at AS updated_at FROM google_contacts_sync WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10) LIMIT 1",
+                (stu["parent_phone"],),
+            )
+            contact_sync = cur.fetchone()
+
+            cur.execute(
+                "SELECT id, template_name, category AS message_type, status, retry_count, last_error, created_at FROM whatsapp_outbox WHERE ia_number = %s ORDER BY created_at DESC LIMIT 10",
+                (ia_number,),
+            )
+            wa_outbox = [{**o, "id": str(o["id"])} for o in cur.fetchall()]
+
+            cur.execute(
+                """
+                SELECT remote_fee_id AS fee_id, previous_fee_paid::float AS previous_fee_paid, fee_paid::float AS last_seen_fee_paid,
+                       receipt_verification_status AS last_verified_status, updated_at
+                FROM payment_first_fee_seen
+                WHERE roll_no = %s
+                ORDER BY updated_at DESC
+                """,
+                (ia_number,),
+            )
+            fee_seen_rows = cur.fetchall()
 
             stu_out = dict(stu)
             stu_out["id"] = str(stu_out["id"])
@@ -98,6 +217,9 @@ async def get_student_profile(ia_number: str):
                 "student": stu_out,
                 "payments": payments,
                 "whatsapp_messages": wa_msgs,
+                "whatsapp_outbox": wa_outbox,
+                "contact_sync": contact_sync,
+                "fee_verification": fee_seen_rows,
                 "timeline": logs,
                 "batch_group": grp,
             }
@@ -246,24 +368,116 @@ async def get_admission_tracker(ia_number: str):
     return {"ia_number": ia_number, "onboarding_status": stu["onboarding_status"], "steps": steps}
 
 
-@ui_router.get("/invoices", dependencies=[Depends(require_role("admin", "accountant"))])
-async def list_invoices():
-    settings = get_settings()
+@ui_router.get("/payments", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
+async def list_payments(
+    q: Optional[str] = None,
+    status: Optional[str] = None,
+    include_test: bool = False,
+    page: int = 1,
+    page_size: int = 25,
+):
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
+    offset = (page - 1) * page_size
+
+    conditions = ["p.demo_run_id IS NULL"]
+    params: list = []
+    if not include_test:
+        conditions.append(
+            "p.ia_number NOT LIKE 'IA-TEST%%' AND p.ia_number NOT LIKE 'IA-DUMMY%%' "
+            "AND p.ia_number NOT LIKE 'IA64278%%' AND p.ia_number NOT LIKE 'IA74278%%'"
+        )
+    if q:
+        conditions.append("(LOWER(p.ia_number) LIKE %s OR LOWER(COALESCE(s.student_name, '')) LIKE %s OR LOWER(p.transaction_ref) LIKE %s)")
+        ql = f"%{q.strip().lower()}%"
+        params.extend([ql, ql, ql])
+    if status == "verified":
+        conditions.append("p.verified = TRUE")
+    elif status == "unverified":
+        conditions.append("p.verified = FALSE")
+
+    where_sql = " AND ".join(conditions)
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
+                f"SELECT COUNT(*) AS cnt FROM payments p LEFT JOIN students s ON s.ia_number = p.ia_number WHERE {where_sql}",
+                tuple(params),
+            )
+            total = cur.fetchone()["cnt"]
+            cur.execute(
+                f"""
+                SELECT p.id, p.ia_number, s.student_name, s.board, s.class_grade,
+                       p.transaction_ref, p.installment_no, p.amount::float AS amount,
+                       p.payment_method, p.payment_date, p.verified,
+                       p.documind_document_id, p.documind_receipt_no, p.receipt_pdf_url, p.notes
+                FROM payments p
+                LEFT JOIN students s ON s.ia_number = p.ia_number
+                WHERE {where_sql}
+                ORDER BY p.payment_date DESC
+                LIMIT %s OFFSET %s
+                """,
+                tuple([*params, page_size, offset]),
+            )
+            items = [{**r, "id": str(r["id"]), "verification_type": "Verified Transaction" if r["verified"] else "Pending Verification"} for r in cur.fetchall()]
+
+            cur.execute(
                 """
+                SELECT pffs.roll_no AS ia_number, s.student_name, pffs.remote_fee_id AS fee_id,
+                       pffs.previous_fee_paid::float AS previous_fee_paid,
+                       pffs.fee_paid::float AS last_seen_fee_paid,
+                       (pffs.fee_paid - pffs.previous_fee_paid)::float AS delta_amount,
+                       pffs.receipt_verification_status AS last_verified_status, pffs.updated_at,
+                       s.agreed_fee::float AS agreed_fee, s.balance_fee::float AS balance_fee, s.next_due_date
+                FROM payment_first_fee_seen pffs
+                LEFT JOIN students s ON s.ia_number = pffs.roll_no
+                WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                ORDER BY pffs.updated_at DESC
+                LIMIT 50
+                """
+            )
+            detected_increases = cur.fetchall()
+
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": items,
+        "detected_increases": detected_increases,
+    }
+
+
+@ui_router.get("/receipts", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
+@ui_router.get("/invoices", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
+async def list_invoices(include_test: bool = True):
+    settings = get_settings()
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            test_cond = "" if include_test else (
+                "AND s.ia_number NOT LIKE 'IA-TEST%' AND s.ia_number NOT LIKE 'IA-DUMMY%' "
+                "AND s.ia_number NOT LIKE 'IA64278%' AND s.ia_number NOT LIKE 'IA74278%'"
+            )
+            cur.execute(
+                f"""
                 SELECT s.ia_number, s.student_name, s.parent_name, s.class_grade, s.board,
-                       s.agreed_fee, s.paid_amount, s.balance_fee,
+                       s.agreed_fee::float AS agreed_fee, s.paid_amount::float AS paid_amount,
+                       s.balance_fee::float AS balance_fee,
                        s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
-                       s.gimbooks_invoice_no, s.invoice_pdf_url, s.payment_status, s.updated_at
+                       s.payment_status, s.onboarding_status, s.updated_at
                 FROM students s
-                WHERE s.demo_run_id IS NULL
+                WHERE s.demo_run_id IS NULL {test_cond}
                 ORDER BY s.updated_at DESC
                 LIMIT 200
                 """
             )
             invoices = cur.fetchall()
+            for inv in invoices:
+                rec_no = inv.get("documind_receipt_no") or ""
+                inv["is_test_receipt"] = bool(
+                    settings.documind_academy_mock_mode
+                    or rec_no.startswith(("TEST", "DM-TEST", "DM-DEMO"))
+                    or inv["ia_number"].startswith(("IA-TEST", "IA-DUMMY"))
+                )
             cur.execute(
                 """
                 SELECT bq.*
@@ -275,7 +489,13 @@ async def list_invoices():
                 """
             )
             queue = [{**r, "id": str(r["id"]), "student_id": str(r["student_id"])} for r in cur.fetchall()]
-            return {"invoices": invoices, "billing_queue": queue, "documind_mode": settings.documind_mode}
+            return {
+                "invoices": invoices,
+                "receipts": invoices,
+                "billing_queue": queue,
+                "documind_mode": settings.documind_mode,
+                "documind_mock_mode": settings.documind_academy_mock_mode,
+            }
 
 
 @ui_router.get("/receipts/documents/{document_id}/pdf")
@@ -350,6 +570,49 @@ async def list_whatsapp_messages():
             return {"messages": msgs, "mode": settings.whatsapp_mode}
 
 
+@ui_router.get("/groups", dependencies=[Depends(require_role("admin"))])
+async def list_groups():
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, board, class_grade, subject, batch, whatsapp_group_jid, group_invite_link, created_at FROM group_directory ORDER BY board, class_grade, subject"
+            )
+            rows = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
+            return {"groups": rows}
+
+
+@ui_router.post("/groups", dependencies=[Depends(require_role("admin"))])
+async def create_or_update_group(body: GroupDirectoryIn):
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO group_directory (board, class_grade, subject, batch, whatsapp_group_jid, group_invite_link)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (class_grade, board) DO UPDATE SET
+                    subject = EXCLUDED.subject,
+                    batch = EXCLUDED.batch,
+                    whatsapp_group_jid = EXCLUDED.whatsapp_group_jid,
+                    group_invite_link = EXCLUDED.group_invite_link
+                RETURNING id, board, class_grade, subject, batch, whatsapp_group_jid, group_invite_link
+                """,
+                (body.board.strip(), body.class_grade.strip(), body.subject.strip(), body.batch.strip(), body.whatsapp_group_jid.strip(), body.group_invite_link.strip()),
+            )
+            row = cur.fetchone()
+            return {"group": {**row, "id": str(row["id"])}}
+
+
+@ui_router.delete("/groups/{group_id}", dependencies=[Depends(require_role("admin"))])
+async def delete_group(group_id: str):
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM group_directory WHERE id = %s RETURNING id", (group_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Group not found")
+            return {"deleted": str(row["id"])}
+
+
 @ui_router.get("/integrations/status", dependencies=[Depends(require_role("admin"))])
 async def get_integrations_status():
     settings = get_settings()
@@ -361,49 +624,45 @@ async def get_integrations_status():
     except Exception:
         n8n_ok = False
 
+    from services.payment_first_sync_service import get_payment_sync_state
+    sync_state = get_payment_sync_state()
+
     return {
         "integrations": [
             {
                 "key": "geniecampus",
-                "name": "GenieCampus (Read-Only)",
-                "status": "Mock mode (Read-Only)"
-                if settings.geniecampus_mode == "mock"
-                else ("Connected (Read-Only)" if settings.geniecampus_api_key else "Not configured"),
-                "mode": settings.geniecampus_mode,
+                "name": "GenieCampus DB (Read-Only Payment-First)",
+                "status": "Polling Active (Test Allowlist)" if (settings.geniecampus_payment_sync_enabled and settings.geniecampus_payment_test_only) else ("Polling Active" if settings.geniecampus_payment_sync_enabled else "Paused"),
+                "mode": f"read_only ({settings.geniecampus_payment_sync_interval_seconds}s poll)",
                 "read_only": True,
-                "missing": "TEST deployment (PR #22) confirmation & read-only integration key required before enabling remote_readonly."
-                if settings.geniecampus_mode == "mock"
-                else None,
+                "allowlist": settings.geniecampus_payment_allowed_roll_nos if settings.geniecampus_payment_test_only else "All",
+                "last_poll_at": sync_state.get("last_poll_at"),
+                "last_error": sync_state.get("last_error"),
+                "missing": None,
             },
             {
                 "key": "documind",
                 "name": "DocuMind AI",
-                "status": "Connected to DocuMind AI — Test Billing Mode"
+                "status": "Connected (Test Receipt Mode)"
                 if (settings.documind_mode == "remote_test" and settings.documind_academy_api_key)
                 else ("Mock mode" if settings.documind_mode in ("mock", "billing_queue") else ("Connected" if settings.documind_academy_api_key else "Not configured")),
-                "mode": settings.documind_mode,
+                "mode": f"{settings.documind_mode} (mock_flag={settings.documind_academy_mock_mode})",
                 "missing": None if (settings.documind_mode == "remote_test" and settings.documind_academy_api_key) else "DocuMind AI base URL and scoped API key required.",
             },
             {
-                "key": "google_sheets",
-                "name": "Google Sheets",
-                "status": "Connected to Google Sheets (Apps Script) — Test Mode"
-                if (settings.google_sheets_mode == "apps_script_test" and settings.google_apps_script_url and settings.google_apps_script_secret)
-                else ("Mock mode" if settings.google_sheets_mode == "mock" else "Not configured"),
-                "mode": settings.google_sheets_mode,
-                "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{settings.google_sheets_spreadsheet_id}/edit"
-                if settings.google_sheets_spreadsheet_id and not settings.google_sheets_spreadsheet_id.startswith("replace-")
-                else None,
-                "missing": None
-                if (settings.google_sheets_mode == "apps_script_test" and settings.google_apps_script_url and settings.google_apps_script_secret)
-                else "GOOGLE_APPS_SCRIPT_URL and GOOGLE_APPS_SCRIPT_SECRET required.",
+                "key": "google_contacts",
+                "name": "Google Contacts",
+                "status": "Connected (People API)" if settings.google_contacts_mode == "google_people_api" else "Disabled / Mock",
+                "mode": settings.google_contacts_mode,
+                "missing": None,
             },
             {
                 "key": "whatsapp",
                 "name": "WhatsApp Business Cloud API",
-                "status": "Mock mode" if settings.whatsapp_mode == "mock" else ("Connected" if settings.whatsapp_access_token else "Not configured"),
+                "status": "Disabled (Safety Flag)" if not settings.whatsapp_send_enabled else f"Active ({settings.whatsapp_mode})",
                 "mode": settings.whatsapp_mode,
-                "missing": "Meta Phone Number ID, Access Token & approved templates required for live mode." if settings.whatsapp_mode == "mock" else None,
+                "send_enabled": settings.whatsapp_send_enabled,
+                "missing": "WHATSAPP_SEND_ENABLED=false (manual/safe hold)." if not settings.whatsapp_send_enabled else None,
             },
             {
                 "key": "n8n",
@@ -452,10 +711,71 @@ async def test_integration(name: str):
             return await GenieCampusClient().verify_connection()
         except Exception as exc:
             return {"name": "geniecampus", "ok": False, "detail": f"GenieCampus read-only check failed: {exc}"}
+    if name == "whatsapp":
+        from integrations.whatsapp import WhatsAppClient
+        try:
+            return await WhatsAppClient().verify_connection()
+        except Exception as exc:
+            return {"name": "whatsapp", "ok": False, "detail": f"WhatsApp Cloud API check failed: {exc}"}
     return {
         "name": name,
         "ok": True,
         "detail": f"{name} is operating safely in mock mode (TEST_MODE={settings.test_mode}).",
+    }
+
+
+@ui_router.get("/whatsapp/summary", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
+async def get_whatsapp_summary():
+    """Return WhatsApp Cloud API connection status, template previews, and outbox delivery counters."""
+    import json
+    from pathlib import Path
+    from api.security import mask_phone
+
+    settings = get_settings()
+    tpl_path = Path("/app/templates/whatsapp/templates.json")
+    if not tpl_path.exists():
+        tpl_path = Path("templates/whatsapp/templates.json")
+    templates_data = json.loads(tpl_path.read_text(encoding="utf-8")) if tpl_path.exists() else {"templates": []}
+
+    raw_recips = [r.strip() for r in (settings.whatsapp_test_recipients or "").split(",") if r.strip()]
+    masked_recips = [mask_phone(r) for r in raw_recips]
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                    COUNT(*) FILTER (WHERE status = 'api_accepted') AS api_accepted,
+                    COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
+                    COUNT(*) FILTER (WHERE status = 'read') AS read,
+                    COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                    COUNT(*) FILTER (WHERE status IN ('skipped_no_authoritative_consent', 'skipped_opted_out', 'skipped_no_consent')) AS consent_blocked
+                FROM whatsapp_outbox
+                """
+            )
+            counts = cur.fetchone() or {}
+            cur.execute(
+                """
+                SELECT id, ia_number, masked_phone, template_name, status, wamid, retry_count, last_error, created_at
+                FROM whatsapp_outbox
+                ORDER BY created_at DESC
+                LIMIT 25
+                """
+            )
+            outbox_rows = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
+
+    return {
+        "connection_status": "Mock mode"
+        if settings.whatsapp_mode == "mock"
+        else ("Connected (Meta Test Mode)" if (settings.whatsapp_access_token and settings.whatsapp_phone_number_id) else "Not configured"),
+        "mode": settings.whatsapp_mode,
+        "api_version": settings.whatsapp_api_version,
+        "send_enabled": settings.whatsapp_send_enabled,
+        "test_recipients_masked": masked_recips,
+        "templates": templates_data.get("templates", []),
+        "counters": {k: int(counts.get(k) or 0) for k in ("pending", "api_accepted", "delivered", "read", "failed", "consent_blocked")},
+        "outbox": outbox_rows,
     }
 
 
@@ -552,34 +872,8 @@ async def get_geniecampus_readonly_status():
 
 
 @ui_router.post("/integrations/geniecampus/simulate-webhook", dependencies=[Depends(require_role("admin", "counselor"))])
-async def simulate_geniecampus_webhook(payload: dict):
-    """
-    Sign a sample GenieCampus webhook payload using HMAC-SHA256 and deliver it
-    to the local webhook receiver for safe offline/TEST simulation.
-    """
-    import hashlib
-    import hmac
-    import json
-    import time
-
-    settings = get_settings()
-    secret = settings.geniecampus_webhook_secret or settings.webhook_secret
-    ts = str(int(time.time()))
-    raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            "http://127.0.0.1:8000/api/v1/webhooks/geniecampus",
-            content=raw_body,
-            headers={
-                "Content-Type": "application/json",
-                "X-Intellekt-Event-Id": str(payload.get("event_id") or f"sim-{ts}"),
-                "X-Intellekt-Timestamp": ts,
-                "X-Intellekt-Signature": f"sha256={sig}",
-            },
-        )
-        return {"status_code": resp.status_code, "response": resp.json()}
+async def simulate_geniecampus_webhook_disabled():
+    raise HTTPException(status_code=410, detail="Demo webhook simulation is permanently disabled for staff.")
 
 
 @ui_router.post("/integrations/google_sheets/setup", dependencies=[Depends(require_role("admin"))])
@@ -601,287 +895,8 @@ async def preview_google_sheets(tab_name: str = "Master_Admissions"):
 
 
 @ui_router.post("/demo/complete-run", dependencies=[Depends(require_role("admin", "counselor"))])
-async def run_complete_demo():
-    """
-    Option A: One-Click Complete Automation Demo.
-    Executes actual n8n Workflow 1 and Workflow 2 with an isolated demo_run_id.
-    """
-    settings = get_settings()
-    if not settings.test_mode:
-        raise HTTPException(status_code=403, detail="Demo Mode is disabled when TEST_MODE=false")
-
-    start_ts = time.perf_counter()
-    demo_run_id = f"DEMO-{uuid.uuid4().hex[:8]}"
-    rand_digits = str(uuid.uuid4().int)[:8]
-    phone = f"98{rand_digits}"
-    student_name = f"Test Student ({demo_run_id[-4:]})"
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        # 1. Trigger Workflow 1 (Enquiry)
-        r_enq = await client.post(
-            f"{settings.n8n_internal_url}/webhook/enquiry-walkin",
-            json={
-                "student_name": student_name,
-                "parent_name": "Test Parent",
-                "parent_phone": phone,
-                "class_grade": "10",
-                "board": "CBSE",
-                "subjects": ["Mathematics", "Science"],
-                "enquiry_source": "walk_in",
-                "whatsapp_consent": True,
-                "demo_run_id": demo_run_id,
-            },
-        )
-        enq_data = r_enq.json() if r_enq.status_code == 200 else {}
-        enquiry_id = enq_data.get("enquiry", {}).get("id")
-
-        # 2. Trigger Workflow 2 (Admission + First Payment + Invoice + Sheets + WhatsApp)
-        tx_ref = f"{demo_run_id}-TX1"
-        r_adm = await client.post(
-            f"{settings.n8n_internal_url}/webhook/admission-confirmed",
-            json={
-                "enquiry_id": enquiry_id,
-                "admission_status": "Converted",
-                "payment_verified": True,
-                "student_name": student_name,
-                "parent_name": "Test Parent",
-                "parent_phone": phone,
-                "student_phone": "9876543211",
-                "class_grade": "10",
-                "board": "CBSE",
-                "subjects": ["Mathematics", "Science"],
-                "whatsapp_consent": True,
-                "agreed_fee": 30000,
-                "paid_amount": 10000,
-                "total_terms": 3,
-                "next_due_date": "2026-12-15",
-                "transaction_ref": tx_ref,
-                "demo_run_id": demo_run_id,
-            },
-        )
-        adm_data = r_adm.json() if r_adm.status_code == 200 else {}
-
-    duration_ms = round((time.perf_counter() - start_ts) * 1000)
-    ia_number = adm_data.get("student", {}).get("ia_number")
-
-    # Tag remaining logs/sheets/payments with demo_run_id for clean Reset Demo Data
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            if enquiry_id:
-                cur.execute("UPDATE enquiries SET demo_run_id = %s WHERE id = %s", (demo_run_id, enquiry_id))
-                cur.execute("UPDATE mock_sheets_rows SET demo_run_id = %s WHERE row_key = %s", (demo_run_id, enquiry_id))
-            if ia_number:
-                cur.execute("UPDATE students SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia_number))
-                cur.execute("UPDATE payments SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia_number))
-                cur.execute("UPDATE whatsapp_messages_log SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia_number))
-                cur.execute("UPDATE mock_sheets_rows SET demo_run_id = %s WHERE row_key = %s", (demo_run_id, ia_number))
-
-    return {
-        "demo_run_id": demo_run_id,
-        "duration_ms": duration_ms,
-        "enquiry": enq_data,
-        "admission": adm_data,
-        "ia_number": ia_number,
-        "executed_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-
 @ui_router.post("/demo/reset", dependencies=[Depends(require_role("admin"))])
-async def reset_demo_data(body: DemoResetIn):
-    """Safely remove ONLY explicitly tagged demo records (demo_run_id IS NOT NULL)."""
-    if not body.confirm:
-        raise HTTPException(status_code=400, detail="Confirmation is required to reset demo data")
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM mock_sheets_rows WHERE demo_run_id IS NOT NULL")
-            cur.execute("DELETE FROM whatsapp_messages_log WHERE demo_run_id IS NOT NULL")
-            cur.execute("DELETE FROM automation_logs WHERE demo_run_id IS NOT NULL")
-            cur.execute("DELETE FROM payments WHERE demo_run_id IS NOT NULL")
-            cur.execute("DELETE FROM students WHERE demo_run_id IS NOT NULL")
-            cur.execute("DELETE FROM enquiries WHERE demo_run_id IS NOT NULL")
-    return {"status": "demo_data_reset", "note": "Only demo-tagged records were removed; production records untouched."}
-
-
-
 @ui_router.post("/demo/lifecycle-run", dependencies=[Depends(require_role("admin", "counselor"))])
-async def run_lifecycle_demo():
-    """
-    Complete Student Lifecycle Demo (15 steps) through actual n8n Workflow 1 & Workflow 2.
-    """
-    settings = get_settings()
-    if not settings.test_mode:
-        raise HTTPException(status_code=403, detail="Demo Mode is disabled when TEST_MODE=false")
-
-    start_ts = time.perf_counter()
-    demo_run_id = f"LIFE-{uuid.uuid4().hex[:8]}"
-    phone = f"98{str(uuid.uuid4().int)[:8]}"
-    student_name = f"Lifecycle Demo ({demo_run_id[-4:]})"
-    sibling_name = f"Sibling Demo ({demo_run_id[-4:]})"
-    timeline = []
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r1 = await client.post(f"{settings.n8n_internal_url}/webhook/enquiry-walkin", json={
-            "student_name": student_name, "parent_name": "Demo Parent", "parent_phone": phone,
-            "class_grade": "10", "board": "CBSE", "subjects": ["Mathematics", "Science"],
-            "enquiry_source": "walk_in", "whatsapp_consent": True, "demo_run_id": demo_run_id,
-        })
-        d1 = r1.json()
-        enq_id = d1.get("enquiry", {}).get("id")
-        timeline.append({"step": 1, "title": "New enquiry registered", "status": "Completed", "detail": f"Created enquiry for {student_name}"})
-
-        r2 = await client.post(f"{settings.n8n_internal_url}/webhook/enquiry-call", json={
-            "student_name": student_name, "parent_name": "Demo Parent", "parent_phone": phone,
-            "class_grade": "10", "board": "CBSE", "enquiry_source": "phone_call", "notes": "Follow-up call",
-        })
-        d2 = r2.json()
-        timeline.append({"step": 2, "title": "Duplicate check", "status": "Completed", "detail": f"Merged interaction into existing enquiry (duplicate={d2.get('duplicate')})"})
-
-        r3 = await client.post(f"{settings.n8n_internal_url}/webhook/enquiry-msg", json={
-            "student_name": sibling_name, "parent_name": "Demo Parent", "parent_phone": phone,
-            "class_grade": "9", "board": "CBSE", "enquiry_source": "whatsapp", "whatsapp_consent": True, "demo_run_id": demo_run_id,
-        })
-        d3 = r3.json()
-        sib_id = d3.get("enquiry", {}).get("id")
-        timeline.append({"step": 3, "title": "Sibling enquiry created", "status": "Completed", "detail": f"Separate record created for {sibling_name} sharing parent phone"})
-
-        await client.post(f"{settings.n8n_internal_url}/webhook/enquiry-status-update", json={
-            "enquiry_id": enq_id, "followup_status": "Interested", "notes": "Parent ready for admission",
-        })
-        timeline.append({"step": 4, "title": "Follow-up completed", "status": "Completed", "detail": "Enquiry updated to Interested"})
-
-        r_adm = await client.post(f"{settings.n8n_internal_url}/webhook/admission-confirmed", json={
-            "enquiry_id": enq_id, "admission_status": "Converted", "payment_verified": True,
-            "student_name": student_name, "parent_name": "Demo Parent", "parent_phone": phone,
-            "student_phone": "9876543211", "class_grade": "10", "board": "CBSE",
-            "subjects": ["Mathematics", "Science"], "whatsapp_consent": True,
-            "agreed_fee": 30000, "paid_amount": 10000, "total_terms": 3,
-            "next_due_date": "2026-12-04", "transaction_ref": f"{demo_run_id}-TX1", "demo_run_id": demo_run_id,
-        })
-        adm = r_adm.json()
-        ia = adm.get("student", {}).get("ia_number")
-        inv = adm.get("invoice", {}).get("invoice_number")
-        timeline.extend([
-            {"step": 5, "title": "Admission confirmed", "status": "Completed", "detail": f"Confirmed admission for {student_name}"},
-            {"step": 6, "title": "First payment of INR 10,000", "status": "Completed", "detail": "Balance updated to INR 20,000"},
-            {"step": 7, "title": "IA number generated", "status": "Completed", "detail": f"Assigned {ia}"},
-            {"step": 8, "title": "DocuMind AI receipt generated", "status": "Simulated", "detail": f"Mock receipt {inv}"},
-            {"step": 9, "title": "Google Sheets updated", "status": "Simulated", "detail": "Master_Admissions synced"},
-            {"step": 10, "title": "WhatsApp onboarding prepared", "status": "Simulated", "detail": "Welcome kit, batch invite & activation link prepared"},
-        ])
-
-        await client.post(f"{settings.n8n_internal_url}/webhook/fee-reminders-run", json={})
-        timeline.append({"step": 11, "title": "Payment reminder triggered", "status": "Simulated", "detail": "Fee reminder prepared for upcoming due date"})
-
-        r_i2 = await client.post(f"{settings.n8n_internal_url}/webhook/installment-payment", json={
-            "ia_number": ia, "payment_verified": True, "amount": 10000, "transaction_ref": f"{demo_run_id}-TX2",
-        })
-        d_i2 = r_i2.json()
-        timeline.append({"step": 12, "title": "Second payment of INR 10,000", "status": "Completed", "detail": f"Paid INR {d_i2['student']['paid_amount']:,.0f}, Balance INR {d_i2['student']['balance_fee']:,.0f}"})
-
-        r_i3 = await client.post(f"{settings.n8n_internal_url}/webhook/installment-payment", json={
-            "ia_number": ia, "payment_verified": True, "amount": 10000, "transaction_ref": f"{demo_run_id}-TX3",
-        })
-        d_i3 = r_i3.json()
-        timeline.extend([
-            {"step": 13, "title": "Final payment of INR 10,000", "status": "Completed", "detail": f"Total paid INR {d_i3['student']['paid_amount']:,.0f}"},
-            {"step": 14, "title": "Outstanding balance becomes zero", "status": "Completed", "detail": f"Status: {d_i3['student']['payment_status']}"},
-            {"step": 15, "title": "Payment reminders stopped", "status": "Completed", "detail": "Next due date cleared automatically"},
-        ])
-
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            for eid in (enq_id, sib_id):
-                if eid:
-                    cur.execute("UPDATE enquiries SET demo_run_id = %s WHERE id = %s", (demo_run_id, eid))
-                    cur.execute("UPDATE mock_sheets_rows SET demo_run_id = %s WHERE row_key = %s", (demo_run_id, eid))
-            if ia:
-                cur.execute("UPDATE students SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia))
-                cur.execute("UPDATE payments SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia))
-                cur.execute("UPDATE whatsapp_messages_log SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia))
-                cur.execute("UPDATE mock_sheets_rows SET demo_run_id = %s WHERE row_key = %s OR row_key LIKE %s", (demo_run_id, ia, f"{demo_run_id}%"))
-
-    return {
-        "demo_run_id": demo_run_id,
-        "duration_ms": round((time.perf_counter() - start_ts) * 1000),
-        "ia_number": ia,
-        "admission": adm,
-        "final_student": d_i3.get("student"),
-        "timeline": timeline,
-    }
-
-
 @ui_router.post("/demo/failure-recovery-run", dependencies=[Depends(require_role("admin", "counselor"))])
-async def run_failure_recovery_demo():
-    """
-    Failure & Recovery Demo:
-    Simulates GimBooks 502 failure -> verifies error detection -> retries safely ->
-    verifies recovery & duplicate IA/payment prevention.
-    """
-    settings = get_settings()
-    if not settings.test_mode:
-        raise HTTPException(status_code=403, detail="Demo Mode is disabled when TEST_MODE=false")
-
-    start_ts = time.perf_counter()
-    demo_run_id = f"RECV-{uuid.uuid4().hex[:8]}"
-    phone = f"98{str(uuid.uuid4().int)[:8]}"
-    tx_ref = f"{demo_run_id}-TX1"
-
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r_fail = await client.post(f"{settings.n8n_internal_url}/webhook/admission-confirmed", json={
-            "admission_status": "Converted", "payment_verified": True,
-            "student_name": f"Recovery Demo ({demo_run_id[-4:]})", "parent_name": "Demo Parent",
-            "parent_phone": phone, "class_grade": "10", "board": "CBSE",
-            "whatsapp_consent": True, "agreed_fee": 30000, "paid_amount": 10000,
-            "total_terms": 3, "transaction_ref": tx_ref, "simulate_gimbooks_failure": True,
-            "demo_run_id": demo_run_id,
-        })
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT ia_number FROM students WHERE idempotency_key = %s LIMIT 1", (tx_ref,))
-                stu = cur.fetchone()
-                ia = stu["ia_number"] if stu else None
-                if ia:
-                    cur.execute("UPDATE students SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia))
-                    cur.execute("UPDATE payments SET demo_run_id = %s WHERE ia_number = %s", (demo_run_id, ia))
-                cur.execute("SELECT id FROM automation_logs WHERE status = 'error' ORDER BY created_at DESC LIMIT 1")
-                err_row = cur.fetchone()
-                if err_row:
-                    cur.execute("UPDATE automation_logs SET demo_run_id = %s, ia_number = %s WHERE id = %s", (demo_run_id, ia, err_row["id"]))
-
-        r_inv = await client.post(
-            "http://backend:8000/api/v1/receipts/generate",
-            headers={"X-API-Key": settings.backend_api_key},
-            json={
-                "ia_number": ia, "customer_name": "Demo Parent", "customer_phone": f"+91{phone}",
-                "amount_paid": 10000, "agreed_fee": 30000, "balance_fee": 20000,
-                "total_terms": 3, "transaction_ref": tx_ref,
-            },
-        )
-        inv_data = r_inv.json()
-
-        r_replay = await client.post(f"{settings.n8n_internal_url}/webhook/admission-confirmed", json={
-            "admission_status": "Converted", "payment_verified": True,
-            "student_name": f"Recovery Demo ({demo_run_id[-4:]})", "parent_name": "Demo Parent",
-            "parent_phone": phone, "class_grade": "10", "board": "CBSE",
-            "agreed_fee": 30000, "paid_amount": 10000, "total_terms": 3, "transaction_ref": tx_ref,
-        })
-        replay_data = r_replay.json()
-
-    if err_row:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE automation_logs SET status = 'success', retry_count = retry_count + 1 WHERE id = %s", (err_row["id"],))
-                cur.execute("UPDATE students SET onboarding_status = 'Completed' WHERE ia_number = %s", (ia,))
-
-    return {
-        "demo_run_id": demo_run_id,
-        "duration_ms": round((time.perf_counter() - start_ts) * 1000),
-        "ia_number": ia,
-        "steps": [
-            {"step": 1, "title": "Integration failure simulated", "status": "Failed", "detail": f"DocuMind AI returned 502 (HTTP {r_fail.status_code})"},
-            {"step": 2, "title": "Error detected & logged safely", "status": "Completed", "detail": "Error recorded with masked PII; admin alert prepared"},
-            {"step": 3, "title": "Safe retry executed", "status": "Completed", "detail": f"Receipt {inv_data.get('receipt_number')} recovered without duplicating payment"},
-            {"step": 4, "title": "Duplicate prevention verified", "status": "Completed", "detail": f"Webhook replay kept original {replay_data.get('student', {}).get('ia_number')} (idempotent_replay={replay_data.get('idempotent_replay')})"},
-        ],
-    }
+async def demo_endpoints_disabled():
+    raise HTTPException(status_code=410, detail="Demo Mode endpoints are permanently disabled for staff.")

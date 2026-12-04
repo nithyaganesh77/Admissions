@@ -87,6 +87,21 @@ def verify_webhook_hmac(payload_bytes: bytes, signature_header: Optional[str]) -
     return hmac.compare_digest(provided, expected)
 
 
+def verify_meta_whatsapp_signature(payload_bytes: bytes, signature_header: Optional[str]) -> tuple[bool, str]:
+    """Verify Meta WhatsApp Cloud API X-Hub-Signature-256: sha256=<hex> using WHATSAPP_APP_SECRET."""
+    settings = get_settings()
+    secret = settings.whatsapp_app_secret or (settings.webhook_secret if settings.whatsapp_mode == "mock" else "")
+    if not secret:
+        return False, "WHATSAPP_APP_SECRET is not configured"
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False, "Missing or invalid X-Hub-Signature-256 header"
+    provided = signature_header.removeprefix("sha256=").strip().lower()
+    expected = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided, expected):
+        return False, "Invalid Meta webhook signature"
+    return True, "ok"
+
+
 _WEBHOOK_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 
 

@@ -34,3 +34,11 @@ If a future integration change breaks the system:
    ```
 3. Re-import and publish the backed-up n8n workflows from `backups/workflows/20261201_204354/` into `intellekt_n8n` (port `5679`).
 4. Rebuild and restart containers: `docker compose up -d --build`.
+
+---
+
+## 6. Official Meta WhatsApp Business Cloud API Integration (Prepared)
+- **Adapter & Outbox:** [`backend/integrations/whatsapp.py`](../backend/integrations/whatsapp.py) + [`011_whatsapp_cloud_api.sql`](../database/migrations/011_whatsapp_cloud_api.sql) (`whatsapp_consent_records`, `whatsapp_outbox`, `whatsapp_webhook_events`).
+- **Safety Gates:** `WHATSAPP_MODE=mock`, `WHATSAPP_SEND_ENABLED=false`, `WHATSAPP_TEST_RECIPIENTS` allowlist, explicit consent verification (`skipped_no_authoritative_consent`), and `idempotency_key` duplicate prevention.
+- **Meta Webhooks:** `GET /webhooks/whatsapp` (challenge verification) and `POST /webhooks/whatsapp` (`X-Hub-Signature-256` HMAC-SHA256 verification, `api_accepted` → `delivered` → `read` / `failed` updates, and inbound `STOP` opt-out).
+- **Templates (`templates/whatsapp/templates.json`):** 8 `UTILITY` templates (`enquiry_ack`, `enquiry_followup`, `admission_welcome`, `class_group_invitation`, `installment_receipt`, `fee_reminder`, `overdue_payment_reminder`, `full_payment_confirmation`) marked `pending_meta_submission`.

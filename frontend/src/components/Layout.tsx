@@ -1,62 +1,58 @@
 import React, { useState } from 'react';
 import {
-  LayoutDashboard, UserPlus, GraduationCap, Users, CreditCard, FileText,
-  MessageCircle, CalendarClock, BarChart3, Bell, FlaskConical, Settings,
-  LogOut, Sun, Moon, Menu, X, ShieldCheck
+  CreditCard,
+  FileText,
+  GraduationCap,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Settings,
+  Users,
+  X,
 } from 'lucide-react';
 import { AuthUser, NavSection } from '../types';
 
 interface LayoutProps {
   user: AuthUser;
   active: NavSection;
-  onNavigate: (s: NavSection) => void;
+  onNavigate: (section: NavSection) => void;
   onLogout: () => void;
-  testMode: boolean;
-  darkMode: boolean;
-  onToggleDark: () => void;
-  notificationCount: number;
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: { id: NavSection; label: string; icon: any; roles: string[] }[] = [
+const NAV_ITEMS: { id: NavSection; label: string; icon: React.ComponentType<{ className?: string }>; roles: string[] }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, roles: ['admin', 'counselor', 'accountant'] },
-  { id: 'enquiries', label: 'Enquiries', icon: UserPlus, roles: ['admin', 'counselor'] },
-  { id: 'admissions', label: 'Admissions', icon: GraduationCap, roles: ['admin', 'counselor'] },
   { id: 'students', label: 'Students', icon: Users, roles: ['admin', 'counselor', 'accountant'] },
-  { id: 'payments', label: 'Payments', icon: CreditCard, roles: ['admin', 'accountant'] },
-  { id: 'invoices', label: 'Invoices', icon: FileText, roles: ['admin', 'accountant'] },
-  { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle, roles: ['admin', 'counselor'] },
-  { id: 'followups', label: 'Follow-ups', icon: CalendarClock, roles: ['admin', 'counselor'] },
-  { id: 'reports', label: 'Reports', icon: BarChart3, roles: ['admin', 'accountant'] },
-  { id: 'notifications', label: 'Notifications', icon: Bell, roles: ['admin', 'counselor', 'accountant'] },
-  { id: 'demo', label: 'Demo & Testing', icon: FlaskConical, roles: ['admin', 'counselor'] },
+  { id: 'payments', label: 'Payments', icon: CreditCard, roles: ['admin', 'counselor', 'accountant'] },
+  { id: 'receipts', label: 'Receipts', icon: FileText, roles: ['admin', 'counselor', 'accountant'] },
   { id: 'settings', label: 'Settings', icon: Settings, roles: ['admin'] },
 ];
 
-export const Layout: React.FC<LayoutProps> = ({
-  user, active, onNavigate, onLogout, testMode, darkMode, onToggleDark, notificationCount, children
-}) => {
+export default function Layout({
+  user,
+  active,
+  onNavigate,
+  onLogout,
+  children,
+}: LayoutProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const visibleItems = NAV_ITEMS.filter((item) => item.roles.includes(user.role));
+  const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(user.role));
 
-  const roleLabel =
-    user.role === 'admin' ? 'Academy Owner' : user.role === 'counselor' ? 'Admission Staff' : 'Accountant';
-
-  const SidebarContent = (
-    <div className="flex flex-col h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 w-64">
-      <div className="px-5 py-5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">
-        <div className="h-10 w-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-lg shadow-sm">
-          IA
+  const renderSidebarContent = () => (
+    <div className="flex flex-col h-full bg-slate-900 text-slate-100 w-64 select-none">
+      <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">
+        <div className="h-10 w-10 rounded-xl bg-indigo-600 flex items-center justify-center shadow-sm">
+          <GraduationCap className="h-6 w-6 text-white" />
         </div>
         <div>
-          <div className="font-semibold text-slate-900 dark:text-white leading-tight">Intellekt Academy</div>
-          <div className="text-xs text-slate-500 dark:text-slate-400">Admissions Console</div>
+          <div className="font-semibold text-sm tracking-tight text-white">Intellekt Academy</div>
+          <div className="text-[11px] text-slate-400">Payment-First Portal</div>
         </div>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {visibleItems.map((item) => {
+      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+        {visibleNav.map((item) => {
           const Icon = item.icon;
           const isActive = active === item.id;
           return (
@@ -66,46 +62,31 @@ export const Layout: React.FC<LayoutProps> = ({
                 onNavigate(item.id);
                 setMobileOpen(false);
               }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition ${
+              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
                 isActive
-                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
               }`}
             >
-              <span className="flex items-center gap-3">
-                <Icon className="w-4 h-4" />
-                {item.label}
-              </span>
-              {item.id === 'notifications' && notificationCount > 0 && (
-                <span className="px-2 py-0.5 text-xs rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">
-                  {notificationCount}
-                </span>
-              )}
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="truncate">{item.label}</span>
             </button>
           );
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-        <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
-          <span>Signed in as</span>
-          <span className="font-medium text-slate-700 dark:text-slate-200">{roleLabel}</span>
-        </div>
-        <div className="flex gap-2">
-          <button
-            onClick={onToggleDark}
-            aria-label="Toggle theme"
-            className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            {darkMode ? 'Light' : 'Dark'}
-          </button>
+      <div className="p-4 border-t border-slate-800 bg-slate-950/50">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-white truncate">{user.username}</div>
+            <div className="text-[11px] uppercase tracking-wider text-indigo-300">{user.role}</div>
+          </div>
           <button
             onClick={onLogout}
-            className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/40"
+            title="Sign out"
+            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            Sign Out
+            <LogOut className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -113,46 +94,50 @@ export const Layout: React.FC<LayoutProps> = ({
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950">
-      <div className="hidden lg:block">{SidebarContent}</div>
+    <div className="min-h-screen flex bg-slate-50 text-slate-900">
+      <aside className="hidden lg:block shrink-0">{renderSidebarContent()}</aside>
 
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setMobileOpen(false)} />
-          <div className="relative z-10">{SidebarContent}</div>
+          <div className="fixed inset-0 bg-slate-950/60" onClick={() => setMobileOpen(false)} />
+          <div className="relative z-10 flex">
+            {renderSidebarContent()}
+            <button
+              onClick={() => setMobileOpen(false)}
+              className="m-3 p-2 h-9 w-9 rounded-full bg-slate-900 text-white flex items-center justify-center"
+              aria-label="Close navigation"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       )}
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 lg:px-8 flex items-center justify-between sticky top-0 z-20">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <button
-              onClick={() => setMobileOpen(!mobileOpen)}
-              className="lg:hidden p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-              aria-label="Open menu"
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden p-2 rounded-lg text-slate-600 hover:bg-slate-100"
+              aria-label="Open navigation"
             >
-              {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              <Menu className="h-5 w-5" />
             </button>
-            <h1 className="text-lg font-semibold capitalize text-slate-900 dark:text-white">
-              {NAV_ITEMS.find((i) => i.id === active)?.label || 'Dashboard'}
+            <h1 className="text-sm sm:text-base font-semibold text-slate-800 capitalize truncate">
+              {active}
             </h1>
           </div>
 
-          <div className="flex items-center gap-3">
-            {testMode && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-200">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Safe Demo / Mock Mode
-              </span>
-            )}
-            <span className="hidden sm:inline text-sm text-slate-600 dark:text-slate-300">
-              {user.username}
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              Payment-First Sync
             </span>
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-8 max-w-7xl w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">{children}</main>
       </div>
     </div>
   );
-};
+}
