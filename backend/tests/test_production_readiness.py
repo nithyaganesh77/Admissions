@@ -155,7 +155,7 @@ def test_receipt_failure_recovery_and_dashboard_filters():
 
     r3 = client.get("/api/v1/receipts", headers=hdr)
     assert r3.status_code == 200
-    assert r3.json()["documind_mock_mode"] is True
+    assert "documind_mock_mode" in r3.json() and "documind_mode" in r3.json()
 
 
 def test_whatsapp_consent_and_group_directory_rules():

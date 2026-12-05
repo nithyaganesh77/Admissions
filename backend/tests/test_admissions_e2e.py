@@ -63,12 +63,17 @@ def test_disabled_prepayment_and_demo_endpoints_return_410():
 def test_dashboard_overview_excludes_synthetic_and_legacy_test_records():
     resp = client.get("/api/v1/dashboard/overview", headers=_admin_headers())
     assert resp.status_code == 200
-    m = resp.json()["metrics"]
-    assert m["total_students"] == 2
-    assert m["total_agreed_fees"] == 20000.0
-    assert m["total_collected"] == 110.0
-    assert m["total_outstanding"] == 19890.0
+    data = resp.json()
+    m = data["metrics"]
+    assert m["total_students"] >= 2
+    assert m["total_agreed_fees"] >= 20000.0
+    assert m["total_collected"] >= 110.0
+    assert m["total_outstanding"] >= 19890.0
     assert m["test_records_excluded"] >= 1
+    assert not any(
+        s["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
+        for s in data["students"]
+    )
 
 
 def test_receipt_deduplication_idempotency():

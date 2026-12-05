@@ -195,6 +195,133 @@ def capture_historical_baseline(conn_factory: Callable[[], Any] | None = None) -
     }
 
 
+def sync_historical_paid_students_to_dashboard(conn_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+    """
+    Ensure all paid historical students (fees.fee_paid > 0) are visible in the local
+    dashboard with accurate student details, agreed fee, paid amount, pending balance,
+    and next_due_date, WITHOUT triggering DocuMind, Google Contacts, or WhatsApp.
+    """
+    factory = conn_factory or _open_railway_readonly_conn
+    with factory() as rconn:
+        with rconn.cursor() as rcur:
+            rcur.execute(
+                """
+                SELECT s.roll_no, f.id AS fee_id, COALESCE(f.total_fee, 0) AS total_fee,
+                       COALESCE(f.fee_paid, 0) AS fee_paid, f.next_due,
+                       s.name, s.class, s.board, s.phone, s.parent_name, s.secondary_contact,
+                       s.batch, s.academic_year_from, s.academic_year_to
+                FROM public.students s
+                JOIN public.fees f ON f.roll_no = s.roll_no
+                WHERE f.fee_paid > 0
+                ORDER BY f.id ASC
+                """
+            )
+            paid_rows = rcur.fetchall()
+
+            subjects_by_roll: dict[str, list[str]] = {}
+            for row in paid_rows:
+                r_no = row[0]
+                if r_no not in subjects_by_roll:
+                    rcur.execute(
+                        """
+                        SELECT sub.subject_name
+                        FROM public.student_subjects ss
+                        JOIN public.subjects sub ON sub.subject_id = ss.subject_id
+                        WHERE ss.roll_no = %s
+                        ORDER BY sub.subject_name
+                        """,
+                        (r_no,),
+                    )
+                    subjects_by_roll[r_no] = [x[0] for x in rcur.fetchall() if x and x[0]]
+
+    synced = 0
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            for row in paid_rows:
+                (
+                    r_no, f_id, f_total, f_paid, f_due,
+                    s_name, s_cls, s_brd, s_phone, s_pname, s_sec,
+                    batch, y_from, y_to,
+                ) = row
+                raw_p = s_phone or s_sec or "9000000000"
+                try:
+                    parent_phone = normalize_indian_phone(raw_p)
+                except ValueError:
+                    parent_phone = "+919000000000"
+                student_phone = _safe_optional_phone(s_sec)
+                if student_phone == parent_phone:
+                    student_phone = None
+
+                agreed = max(float(f_total or f_paid), 0.0)
+                paid = max(float(f_paid or 0.0), 0.0)
+                balance = max(agreed - paid, 0.0)
+                pay_status = "Paid" if balance <= 0 else "Partial"
+                due_val = f_due.isoformat() if hasattr(f_due, "isoformat") else (str(f_due) if f_due else None)
+                if balance <= 0:
+                    due_val = None
+                acad_year = str(batch or (f"{y_from}-{y_to}" if y_from and y_to else "")).strip() or None
+                subjs = subjects_by_roll.get(r_no, [])
+
+                cur.execute("SELECT id, documind_receipt_no, onboarding_status FROM students WHERE ia_number = %s LIMIT 1", (r_no,))
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute(
+                        """
+                        UPDATE students
+                        SET agreed_fee = %s,
+                            paid_amount = %s,
+                            payment_status = %s,
+                            next_due_date = %s,
+                            subjects = CASE WHEN %s <> '{}' THEN %s ELSE subjects END,
+                            academic_year = COALESCE(%s, academic_year),
+                            is_historical = TRUE,
+                            historical_classified_at = COALESCE(historical_classified_at, NOW()),
+                            updated_at = NOW()
+                        WHERE ia_number = %s
+                        """,
+                        (agreed, paid, pay_status, due_val, subjs, subjs, acad_year, r_no),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO students (
+                            ia_number, student_name, parent_name, class_grade, board, subjects,
+                            academic_year, parent_phone, student_phone, whatsapp_consent,
+                            gross_fee, discount_amount, agreed_fee, paid_amount, total_terms,
+                            next_due_date, admission_status, payment_status, onboarding_status,
+                            idempotency_key, is_historical, historical_classified_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, FALSE,
+                            %s, 0, %s, %s, 3,
+                            %s, 'Converted', %s, 'Completed',
+                            %s, TRUE, NOW()
+                        )
+                        ON CONFLICT (ia_number) DO NOTHING
+                        """,
+                        (
+                            r_no,
+                            (s_name or "Student").strip(),
+                            (s_pname or "Parent").strip(),
+                            str(s_cls or "10").strip(),
+                            str(s_brd or "CBSE").strip(),
+                            subjs,
+                            acad_year,
+                            parent_phone,
+                            student_phone,
+                            agreed,
+                            agreed,
+                            paid,
+                            due_val,
+                            pay_status,
+                            f"GC-HIST-{f_id}",
+                        ),
+                    )
+                synced += 1
+    return {"status": "ok", "paid_historical_students_synced": synced}
+
+
 def initialize_payment_baseline(conn_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
     state = get_payment_sync_state()
     if state.get("baseline_initialized"):

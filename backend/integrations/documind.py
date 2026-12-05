@@ -134,6 +134,21 @@ class DocuMindClient:
             "document_type": raw_doc_type,
             "mock_mode": True if mode == "remote_test" else bool(self.settings.documind_academy_mock_mode),
         }
+        is_synthetic = ia_number.startswith(("IA-TEST", "IA-DUMMY", "IA-PR-", "PYTEST", "IA-HIST-"))
+        use_mock = True if (mode == "remote_test" or is_synthetic) else bool(self.settings.documind_academy_mock_mode)
+        if not is_synthetic:
+            if use_mock and not bool(self.settings.documind_academy_mock_mode):
+                raise RuntimeError("Refusing to send real student data to mock DocuMind billing.")
+            if mode == "live" and not bool(self.settings.documind_production_ack_enabled):
+                raise RuntimeError("Stage 2 production DocuMind acknowledgements are disabled (DOCUMIND_PRODUCTION_ACK_ENABLED=false).")
+
+        doc_type = raw_doc_type
+        if mode == "live" and doc_type in ("TAX_INVOICE", "FEE_RECEIPT") and not is_synthetic:
+            # Stage 2 enables PAYMENT_ACKNOWLEDGEMENT only; official receipts & tax invoices remain disabled
+            doc_type = "PAYMENT_ACKNOWLEDGEMENT"
+
+        documind_payload["document_type"] = doc_type
+        documind_payload["mock_mode"] = use_mock
         # Strip explicit None values cleanly so schema defaults/optional handling applies
         documind_payload = {k: v for k, v in documind_payload.items() if v is not None}
 
