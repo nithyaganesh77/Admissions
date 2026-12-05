@@ -67,7 +67,8 @@ def get_payment_sync_state() -> dict[str, Any]:
                 SELECT source_db, baseline_initialized, baseline_max_payment_id,
                        baseline_payment_count, baseline_initialized_at,
                        last_synced_payment_id, synced_count, last_run_at, last_status, last_error,
-                       baseline_max_fee_id, last_synced_fee_id
+                       baseline_max_fee_id, last_synced_fee_id,
+                       historical_baseline_captured, historical_baseline_count, production_activation_at
                 FROM payment_first_sync_state
                 WHERE id = 1
                 """
