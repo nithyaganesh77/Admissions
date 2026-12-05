@@ -1074,54 +1074,65 @@ async def _complete_post_receipt_onboarding(
 
     wa_status = "skipped_subsequent_payment"
     if is_first_payment:
-        from integrations.google_contacts import _derive_subject_code, _short_year
-        subj_code = _derive_subject_code(subjects) or "All"
-        resolved_batch = str(batch or (f"{_short_year(year_from)}-{_short_year(year_to)}" if year_from and year_to else "")).strip()
-        group_key = f"{class_grade}|{board}".lower()
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
-                    (student_row["ia_number"], group_key),
-                )
-                already_invited = cur.fetchone() is not None
-                cur.execute(
-                    """
-                    SELECT group_invite_link FROM group_directory
-                    WHERE LOWER(class_grade) = LOWER(%s)
-                      AND LOWER(board) = LOWER(%s)
-                      AND is_active = TRUE
-                      AND (LOWER(COALESCE(subject, 'All')) IN (LOWER(%s), 'all'))
-                      AND (%s = '' OR LOWER(COALESCE(batch, %s)) = LOWER(%s))
-                    ORDER BY CASE WHEN LOWER(COALESCE(subject, 'All')) = LOWER(%s) THEN 0 ELSE 1 END
-                    LIMIT 1
-                    """,
-                    (class_grade, board, subj_code, resolved_batch, resolved_batch, resolved_batch, subj_code),
-                )
-                grp_row = cur.fetchone()
-        if already_invited:
-            wa_status = "skipped_already_invited"
-        elif not grp_row or not grp_row.get("group_invite_link"):
-            wa_status = "pending_group_configuration"
+        contact_ok = not contact_status.startswith(("Failed", "Held", "Not Applicable"))
+        if not contact_ok:
+            wa_status = "held_contact_pending"
         else:
-            wa_resp = await wa.send_template_message(
-                to_phone=student_row["parent_phone"],
-                template_name="class_group_invitation",
-                body_params=[student_row["student_name"], f"Class {class_grade} - {board}", grp_row["group_invite_link"]],
-                consent_granted=bool(student_row.get("whatsapp_consent")),
-            )
-            wa_status = str(wa_resp.get("status") or "skipped")
-            if wa_status in ("sent", "mock_sent"):
-                with get_db_conn() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, wamid)
-                            VALUES (%s, %s, %s, %s)
-                            ON CONFLICT (ia_number, group_key) DO NOTHING
-                            """,
-                            (student_row["ia_number"], group_key, wa_status, wa_resp.get("message_id")),
-                        )
+            from integrations.google_contacts import _derive_subject_code, _short_year
+            subj_code = _derive_subject_code(subjects) or "All"
+            resolved_batch = str(batch or (f"{_short_year(year_from)}-{_short_year(year_to)}" if year_from and year_to else "")).strip()
+            group_key = f"{class_grade}|{board}".lower()
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
+                        (student_row["ia_number"], group_key),
+                    )
+                    already_invited = cur.fetchone() is not None
+                    cur.execute(
+                        """
+                        SELECT group_invite_link FROM group_directory
+                        WHERE LOWER(class_grade) = LOWER(%s)
+                          AND LOWER(board) = LOWER(%s)
+                          AND is_active = TRUE
+                          AND (LOWER(COALESCE(subject, 'All')) IN (LOWER(%s), 'all'))
+                          AND (%s = '' OR LOWER(COALESCE(batch, %s)) = LOWER(%s))
+                        ORDER BY CASE WHEN LOWER(COALESCE(subject, 'All')) = LOWER(%s) THEN 0 ELSE 1 END
+                        LIMIT 1
+                        """,
+                        (class_grade, board, subj_code, resolved_batch, resolved_batch, resolved_batch, subj_code),
+                    )
+                    grp_row = cur.fetchone()
+            if already_invited:
+                wa_status = "skipped_already_invited"
+            elif not grp_row or not grp_row.get("group_invite_link"):
+                wa_status = "pending_group_configuration"
+            else:
+                wa_resp = await wa.send_template_message(
+                    to_phone=student_row["parent_phone"],
+                    template_name="class_group_invitation",
+                    body_params=[
+                        student_row["parent_name"],
+                        f"Class {class_grade} - {board}",
+                        student_row["student_name"],
+                        student_row["ia_number"],
+                        grp_row["group_invite_link"],
+                    ],
+                    consent_granted=bool(student_row.get("whatsapp_consent")),
+                    idempotency_key=f"wa-grp:{student_row['ia_number']}:{group_key}",
+                )
+                wa_status = str(wa_resp.get("status") or "skipped")
+                if wa_status in ("sent", "mock_sent"):
+                    with get_db_conn() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, wamid)
+                                VALUES (%s, %s, %s, %s)
+                                ON CONFLICT (ia_number, group_key) DO NOTHING
+                                """,
+                                (student_row["ia_number"], group_key, wa_status, wa_resp.get("message_id")),
+                            )
     return contact_status, wa_status
 
 
