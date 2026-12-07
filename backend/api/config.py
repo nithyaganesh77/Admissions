@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     # Database
     database_url: str = "postgresql://intellekt_app:intellekt_dev_pass_2026@postgres:5432/intellekt_admissions"
 
+    # CORS / Cloud networking
+    cors_allowed_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
     # Integrations
     enable_in_process_sync: bool = False
     geniecampus_mode: str = "mock"
