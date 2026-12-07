@@ -22,21 +22,24 @@ services:
     networks:
       - intellekt_net
 
-  backend:
+  app:
     build:
-      context: ./backend
+      context: .
       dockerfile: Dockerfile
-    container_name: intellekt_backend
+    container_name: intellekt_app
     restart: unless-stopped
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-intellekt_app}:${POSTGRES_PASSWORD:-intellekt_dev_pass_2026}@postgres:5432/${POSTGRES_DB:-intellekt_admissions}
+      ENABLE_EMBEDDED_WORKER: "true"
+      ENABLE_IN_PROCESS_SYNC: "false"
+      STATIC_DASHBOARD_DIR: /app/static_dashboard
       TZ: ${TZ:-Asia/Kolkata}
     ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8000"
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     volumes:
-      - ./backend:/app
       - ./credentials:/app/credentials:ro
     depends_on:
       postgres:
@@ -46,68 +49,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 15s
-    networks:
-      - intellekt_net
-
-  worker:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: intellekt_worker
-    restart: unless-stopped
-    command: ["python", "-m", "worker.main"]
-    env_file:
-      - .env
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-intellekt_app}:${POSTGRES_PASSWORD:-intellekt_dev_pass_2026}@postgres:5432/${POSTGRES_DB:-intellekt_admissions}
-      TZ: ${TZ:-Asia/Kolkata}
-    volumes:
-      - ./backend:/app
-      - ./credentials:/app/credentials:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "from worker.main import assert_worker_healthy; assert_worker_healthy()"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
       start_period: 20s
-    networks:
-      - intellekt_net
-
-  dashboard:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    container_name: intellekt_dashboard
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8501:8501"
-    depends_on:
-      backend:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8501/ >/dev/null 2>&1 || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-    networks:
-      - intellekt_net
-
-  webhook_proxy:
-    image: nginx:1.27-alpine
-    container_name: intellekt_webhook_proxy
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8090:8090"
-    volumes:
-      - ./infra/nginx-webhook.conf:/etc/nginx/conf.d/default.conf:ro
-    depends_on:
-      backend:
-        condition: service_healthy
     networks:
       - intellekt_net
 

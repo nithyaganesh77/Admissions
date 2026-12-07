@@ -369,7 +369,7 @@ async def run_poll_cycle(worker_id: str, interval_seconds: int) -> dict[str, Any
     return res
 
 
-async def worker_loop() -> None:
+async def worker_loop(install_signal_handlers: bool = True) -> None:
     settings = get_settings()
     interval = max(15, int(settings.geniecampus_payment_sync_interval_seconds or 60))
     worker_id = make_worker_id()
@@ -377,11 +377,12 @@ async def worker_loop() -> None:
     stop_event = asyncio.Event()
 
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
+    if install_signal_handlers:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
 
     logger.info("Python Automation Worker %s starting (interval=%ss)", worker_id, interval)
     update_worker_state(worker_id=worker_id, status="idle", started_at=started_at)

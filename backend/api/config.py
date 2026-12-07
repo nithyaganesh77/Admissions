@@ -31,7 +31,10 @@ class Settings(BaseSettings):
     # CORS / Cloud networking
     cors_allowed_origins: str = "http://localhost:8501,http://127.0.0.1:8501"
     # Integrations
+    # Single-service / Worker mode
     enable_in_process_sync: bool = False
+    enable_embedded_worker: bool = True
+    static_dashboard_dir: str = "/app/static_dashboard"
     geniecampus_mode: str = "mock"
     geniecampus_base_url: str = "http://localhost:8000/mock/geniecampus"
     geniecampus_test_api_base_url: str = ""

@@ -1,8 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -18,6 +21,7 @@ from api.routes import (
 from api.ui_routes import ui_router
 from mocks.mock_routes import mock_router
 from services.payment_first_sync_service import payment_first_sync_loop
+from worker.main import worker_loop
 
 limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
 
@@ -26,7 +30,9 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
 async def lifespan(_app: FastAPI):
     tasks: list[asyncio.Task] = []
     settings = get_settings()
-    if settings.enable_in_process_sync and settings.geniecampus_payment_sync_enabled:
+    if settings.enable_embedded_worker:
+        tasks.append(asyncio.create_task(worker_loop(install_signal_handlers=False)))
+    elif settings.enable_in_process_sync and settings.geniecampus_payment_sync_enabled:
         tasks.append(asyncio.create_task(payment_first_sync_loop()))
     try:
         yield
@@ -78,3 +84,19 @@ async def health_check(request: Request):
         return {"status": "healthy", "database": "connected"}
     except Exception as exc:
         return {"status": "unhealthy", "database": str(exc)}
+
+
+_static_dir = Path(_settings_for_cors.static_dashboard_dir)
+if _static_dir.is_dir():
+    _assets_dir = _static_dir / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="static_assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        if full_path.startswith(("api/", "webhooks/", "mock/")):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = (_static_dir / full_path).resolve()
+        if full_path and candidate.is_file() and candidate.is_relative_to(_static_dir.resolve()):
+            return FileResponse(str(candidate))
+        return FileResponse(str(_static_dir / "index.html"))
