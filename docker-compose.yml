@@ -69,7 +69,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "from datetime import datetime, timezone; from api.db import get_db_conn; conn=get_db_conn().__enter__(); cur=conn.cursor(); cur.execute('SELECT heartbeat_at FROM automation_worker_state WHERE id=1'); hb=cur.fetchone()['heartbeat_at']; assert hb and (datetime.now(timezone.utc)-hb).total_seconds() < 180"]
+      test: ["CMD", "python", "-c", "from worker.main import assert_worker_healthy; assert_worker_healthy()"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -45,6 +45,18 @@ def make_worker_id() -> str:
     return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
 
+def assert_worker_healthy(max_age_seconds: int = 180) -> None:
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, heartbeat_at FROM automation_worker_state WHERE id = 1")
+            row = cur.fetchone()
+    if not row or not row.get("heartbeat_at"):
+        raise RuntimeError("Worker heartbeat missing")
+    age = (datetime.now(timezone.utc) - row["heartbeat_at"]).total_seconds()
+    if age >= max_age_seconds or row.get("status") == "stopped":
+        raise RuntimeError(f"Worker unhealthy: status={row.get('status')} age={age:.1f}s")
+
+
 def update_worker_state(
     *,
     worker_id: str,
