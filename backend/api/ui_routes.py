@@ -864,19 +864,57 @@ async def delete_group(group_id: str):
             return {"deleted": str(row["id"])}
 
 
+def _fetch_automation_engine_summary() -> dict:
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM automation_worker_state WHERE id = 1")
+            wstate = cur.fetchone() or {}
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status IN ('pending', 'retry_scheduled', 'processing')) AS pending_jobs,
+                    COUNT(*) FILTER (WHERE status IN ('failed', 'needs_reconciliation')) AS failed_jobs
+                FROM automation_jobs
+                """
+            )
+            counts = cur.fetchone() or {}
+            cur.execute(
+                """
+                SELECT id, job_type, ia_number, status, attempts, max_attempts, last_error, ambiguous_reason, updated_at
+                FROM automation_jobs
+                WHERE status IN ('failed', 'needs_reconciliation')
+                ORDER BY updated_at DESC
+                LIMIT 25
+                """
+            )
+            failed_jobs = cur.fetchall()
+    heartbeat = wstate.get("heartbeat_at")
+    healthy = False
+    if heartbeat:
+        age_sec = (datetime.now(timezone.utc) - heartbeat).total_seconds()
+        healthy = age_sec < 180 and wstate.get("status") != "stopped"
+    return {
+        "worker_id": wstate.get("worker_id"),
+        "healthy": healthy,
+        "status": "Healthy" if healthy else (wstate.get("status") or "Offline").capitalize(),
+        "heartbeat_at": heartbeat,
+        "last_sync_at": wstate.get("last_sync_at"),
+        "next_sync_at": wstate.get("next_sync_at"),
+        "last_sync_status": wstate.get("last_sync_status"),
+        "last_sync_error": wstate.get("last_sync_error"),
+        "pending_jobs": int(counts.get("pending_jobs") or 0),
+        "failed_jobs_count": int(counts.get("failed_jobs") or 0),
+        "failed_jobs": failed_jobs,
+    }
+
+
 @ui_router.get("/integrations/status", dependencies=[Depends(require_role("admin"))])
 async def get_integrations_status():
     settings = get_settings()
-    n8n_ok = False
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            r = await client.get(f"{settings.n8n_internal_url}/healthz")
-            n8n_ok = r.status_code == 200
-    except Exception:
-        n8n_ok = False
 
     from services.payment_first_sync_service import get_payment_sync_state
     sync_state = get_payment_sync_state()
+    worker_summary = _fetch_automation_engine_summary()
 
     return {
         "integrations": [
@@ -916,13 +954,19 @@ async def get_integrations_status():
                 "missing": "WHATSAPP_SEND_ENABLED=false (manual/safe hold)." if not settings.whatsapp_send_enabled else None,
             },
             {
-                "key": "n8n",
-                "name": "n8n Automation Engine",
-                "status": "Connected" if n8n_ok else "Connection failed",
-                "mode": "active (2 workflows on port 5679)",
-                "missing": None if n8n_ok else "n8n container unreachable.",
+                "key": "python_automation",
+                "name": "Python Automation Engine",
+                "status": worker_summary["status"],
+                "mode": f"dedicated worker ({settings.geniecampus_payment_sync_interval_seconds}s poll, PostgreSQL queue)",
+                "last_poll_at": worker_summary["last_sync_at"],
+                "next_sync_at": worker_summary["next_sync_at"],
+                "pending_jobs": worker_summary["pending_jobs"],
+                "failed_jobs": worker_summary["failed_jobs_count"],
+                "missing": None if worker_summary["healthy"] else "Python automation worker heartbeat stale or offline.",
             },
         ],
+        "automation_engine": worker_summary,
+        "failed_jobs": worker_summary["failed_jobs"],
         "test_mode": settings.test_mode,
         "historical_protection": {
             "active": True,
@@ -989,10 +1033,13 @@ async def delete_authorized_google_contact(ia_number: str):
 @ui_router.post("/integrations/{name}/test", dependencies=[Depends(require_role("admin"))])
 async def test_integration(name: str):
     settings = get_settings()
-    if name == "n8n":
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.get(f"{settings.n8n_internal_url}/healthz")
-            return {"name": name, "ok": r.status_code == 200, "detail": "n8n healthz responded 200 OK"}
+    if name == "python_automation":
+        summary = _fetch_automation_engine_summary()
+        return {
+            "name": "python_automation",
+            "ok": summary["healthy"],
+            "detail": f"Worker {summary['worker_id'] or 'unknown'} status={summary['status']} (pending={summary['pending_jobs']}, failed={summary['failed_jobs_count']})",
+        }
     if name == "documind":
         if settings.documind_mode in ("remote_test", "live"):
             dm = DocuMindClient()
@@ -1180,6 +1227,32 @@ async def get_geniecampus_readonly_status():
         "duplicate_events_prevented": int(inbox_counts.get("duplicate_prevented") or 0),
         "failed_operations": failed_events,
     }
+
+
+@ui_router.post("/automation/jobs/{job_id}/retry", dependencies=[Depends(require_role("admin"))])
+async def retry_automation_job(job_id: int):
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE automation_jobs
+                SET status = 'pending',
+                    attempts = 0,
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    run_after = NOW(),
+                    last_error = NULL,
+                    ambiguous_reason = NULL,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, job_type, ia_number, status
+                """,
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Automation job not found")
+            return {"job": dict(row)}
 
 
 @ui_router.post("/integrations/geniecampus/simulate-webhook", dependencies=[Depends(require_role("admin", "counselor"))])

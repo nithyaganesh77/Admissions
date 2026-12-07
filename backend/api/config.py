@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://intellekt_app:intellekt_dev_pass_2026@postgres:5432/intellekt_admissions"
 
     # Integrations
-    n8n_internal_url: str = "http://n8n:5678"
+    enable_in_process_sync: bool = False
     geniecampus_mode: str = "mock"
     geniecampus_base_url: str = "http://localhost:8000/mock/geniecampus"
     geniecampus_test_api_base_url: str = ""

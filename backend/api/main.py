@@ -26,7 +26,7 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
 async def lifespan(_app: FastAPI):
     tasks: list[asyncio.Task] = []
     settings = get_settings()
-    if settings.geniecampus_payment_sync_enabled:
+    if settings.enable_in_process_sync and settings.geniecampus_payment_sync_enabled:
         tasks.append(asyncio.create_task(payment_first_sync_loop()))
     try:
         yield

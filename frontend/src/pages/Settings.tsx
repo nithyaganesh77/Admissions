@@ -10,6 +10,7 @@ interface SettingsProps {
 export default function Settings({ user }: SettingsProps) {
   const [integrations, setIntegrations] = useState<any[]>([]);
   const [failedLogs, setFailedLogs] = useState<any[]>([]);
+  const [failedJobs, setFailedJobs] = useState<any[]>([]);
   const [historicalProt, setHistoricalProt] = useState<any>(null);
   const [approvalStatus, setApprovalStatus] = useState<any>(null);
   const [testMode, setTestMode] = useState(true);
@@ -38,6 +39,7 @@ export default function Settings({ user }: SettingsProps) {
       ]);
       setIntegrations(intRes.integrations || []);
       setFailedLogs(intRes.failed_logs || []);
+      setFailedJobs(intRes.failed_jobs || []);
       setHistoricalProt(intRes.historical_protection || null);
       setApprovalStatus(intRes.approval_status || null);
       setTestMode(Boolean(intRes.test_mode));
@@ -136,6 +138,15 @@ export default function Settings({ user }: SettingsProps) {
     }
   };
 
+  const handleRetryJob = async (jobId: number) => {
+    try {
+      await apiFetch(`/automation/jobs/${jobId}/retry`, user.token, { method: 'POST' });
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Failed to retry automation job.');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -214,7 +225,15 @@ export default function Settings({ user }: SettingsProps) {
               <div className="text-[11px] text-slate-600 font-mono">Allowlist: {item.allowlist}</div>
             )}
             {item.last_poll_at && (
-              <div className="text-[11px] text-slate-500">Last poll: {formatIST(item.last_poll_at)}</div>
+              <div className="text-[11px] text-slate-500">Last sync: {formatIST(item.last_poll_at)}</div>
+            )}
+            {item.next_sync_at && (
+              <div className="text-[11px] text-slate-500">Next sync: {formatIST(item.next_sync_at)}</div>
+            )}
+            {(typeof item.pending_jobs === 'number' || typeof item.failed_jobs === 'number') && (
+              <div className="text-[11px] text-slate-600 font-medium">
+                Pending jobs: {item.pending_jobs ?? 0} · Failed/Reconcile: {item.failed_jobs ?? 0}
+              </div>
             )}
             {item.missing && (
               <div className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">{item.missing}</div>
@@ -223,18 +242,43 @@ export default function Settings({ user }: SettingsProps) {
         ))}
       </div>
 
-      {/* Pending Automation Failures */}
+      {/* Pending Automation Failures & Job Retries */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="px-4 py-3.5 border-b border-slate-100 flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 text-amber-600" />
           <h3 className="text-sm font-semibold text-slate-900">
-            Pending Automation Failures ({failedLogs.length})
+            Pending Automation Failures & Queue Retries ({failedJobs.length + failedLogs.length})
           </h3>
         </div>
-        {failedLogs.length === 0 ? (
-          <div className="p-4 text-xs text-slate-500">No active automation failures.</div>
+        {failedJobs.length === 0 && failedLogs.length === 0 ? (
+          <div className="p-4 text-xs text-slate-500">No active automation failures or queued retries.</div>
         ) : (
           <div className="divide-y divide-slate-100">
+            {failedJobs.map((job) => (
+              <div
+                key={`job-${job.id}`}
+                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-slate-900">Job: {job.job_type}</span>
+                  {job.ia_number && <span className="ml-2 font-mono text-indigo-700">{job.ia_number}</span>}
+                  <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-semibold">
+                    {job.status}
+                  </span>
+                  <div className="text-slate-600 mt-0.5">{job.ambiguous_reason || job.last_error || 'Job requires retry/reconciliation'}</div>
+                  <div className="text-[11px] text-slate-400">
+                    Attempts: {job.attempts}/{job.max_attempts} · {formatIST(job.updated_at)}
+                  </div>
+                </div>
+                <button
+                  onClick={() => handleRetryJob(job.id)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold self-start sm:self-auto"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Retry Job
+                </button>
+              </div>
+            ))}
             {failedLogs.map((log) => (
               <div
                 key={log.id}

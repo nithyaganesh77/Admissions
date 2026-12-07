@@ -1,0 +1,174 @@
+# Production Docker Compose for Debian 13 (Trixie) on Google Compute Engine
+# Internal DB and admin ports are bound strictly to 127.0.0.1 (access via SSH tunnel / IAP).
+# Public exposure is limited strictly to /api/v1/webhooks/whatsapp via webhook_proxy + Cloudflare Tunnel.
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: intellekt_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-intellekt_admissions}
+      POSTGRES_USER: ${POSTGRES_USER:-intellekt_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      TZ: ${TZ:-Asia/Kolkata}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-intellekt_app} -d ${POSTGRES_DB:-intellekt_admissions}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.75"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intellekt_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-intellekt_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-intellekt_admissions}
+      ENABLE_IN_PROCESS_SYNC: "false"
+      TZ: ${TZ:-Asia/Kolkata}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./credentials:/app/credentials:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.75"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: intellekt_worker
+    restart: unless-stopped
+    command: ["python", "-m", "worker.main"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-intellekt_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-intellekt_admissions}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ./credentials:/app/credentials:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from datetime import datetime, timezone; from api.db import get_db_conn; conn=get_db_conn().__enter__(); cur=conn.cursor(); cur.execute('SELECT heartbeat_at FROM automation_worker_state WHERE id=1'); hb=cur.fetchone()['heartbeat_at']; assert hb and (datetime.now(timezone.utc)-hb).total_seconds() < 180"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.75"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+  dashboard:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: intellekt_dashboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8501/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+  webhook_proxy:
+    image: nginx:1.27-alpine
+    container_name: intellekt_webhook_proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./infra/nginx-webhook.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: "0.25"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: intellekt_cloudflared
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run", "--token", "${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN required}"]
+    depends_on:
+      - webhook_proxy
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+    logging: *default-logging
+    networks:
+      - intellekt_net
+
+volumes:
+  postgres_data:
+
+networks:
+  intellekt_net:
+    driver: bridge
