@@ -168,6 +168,117 @@ def test_whatsapp_consent_and_group_directory_rules():
     assert "is_active" in groups[0]
     assert "group_name" in groups[0]
 
+    # Invalid invite link must be rejected (use synthetic board only, never real boards)
+    bad_link = client.post(
+        "/api/v1/groups",
+        headers=hdr,
+        json={
+            "board": "TEST_BOARD_SYNTHETIC",
+            "class_grade": "99",
+            "subject": "All",
+            "batch": "26-27",
+            "group_name": "Test Invalid Link",
+            "group_invite_link": "https://example.com/not-whatsapp",
+        },
+    )
+    assert bad_link.status_code == 422
+
+    # Missing required group_name must be rejected
+    bad_name = client.post(
+        "/api/v1/groups",
+        headers=hdr,
+        json={
+            "board": "TEST_BOARD_SYNTHETIC",
+            "class_grade": "99",
+            "subject": "All",
+            "batch": "26-27",
+            "group_name": "   ",
+            "group_invite_link": "https://chat.whatsapp.com/TestInviteCode123",
+        },
+    )
+    assert bad_name.status_code == 422
+
+    # Saving without whatsapp_group_jid succeeds
+    created = client.post(
+        "/api/v1/groups",
+        headers=hdr,
+        json={
+            "board": "TEST_BOARD_SYNTHETIC",
+            "class_grade": "99",
+            "subject": "All",
+            "batch": "26-27",
+            "group_name": "TEST_BOARD_SYNTHETIC Class 99 (26-27)",
+            "group_invite_link": "https://chat.whatsapp.com/TestInviteCode123",
+        },
+    )
+    assert created.status_code == 200, created.text
+    grp = created.json()["group"]
+    assert grp["whatsapp_group_jid"] is None
+    assert grp["group_invite_link"] == "https://chat.whatsapp.com/TestInviteCode123"
+
+    # Editing existing group mapping via PUT succeeds
+    updated = client.put(
+        f"/api/v1/groups/{grp['id']}",
+        headers=hdr,
+        json={
+            "board": "TEST_BOARD_SYNTHETIC",
+            "class_grade": "99",
+            "subject": "Physics",
+            "batch": "26-27",
+            "group_name": "TEST_BOARD_SYNTHETIC Class 99 Physics",
+            "group_invite_link": "https://chat.whatsapp.com/UpdatedPhysics2627",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["group"]["subject"] == "Physics"
+    assert updated.json()["group"]["group_name"] == "TEST_BOARD_SYNTHETIC Class 99 Physics"
+
+    # Separate groups for Mathematics, Both, and different academic year (27-28) coexist
+    extra_specs = [
+        ("Mathematics", "26-27", "https://chat.whatsapp.com/SyntheticMaths2627"),
+        ("Both", "26-27", "https://chat.whatsapp.com/SyntheticBoth2627"),
+        ("Physics", "27-28", "https://chat.whatsapp.com/SyntheticPhysics2728"),
+    ]
+    created_ids = [grp["id"]]
+    for subj, b_val, link in extra_specs:
+        res = client.post(
+            "/api/v1/groups",
+            headers=hdr,
+            json={
+                "board": "TEST_BOARD_SYNTHETIC",
+                "class_grade": "99",
+                "subject": subj,
+                "batch": b_val,
+                "group_name": f"TEST_BOARD_SYNTHETIC Class 99 {subj} ({b_val})",
+                "group_invite_link": link,
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["group"]["board"] == "TEST_BOARD_SYNTHETIC"
+        created_ids.append(res.json()["group"]["id"])
+
+    assert len(set(created_ids)) == 4
+
+    # Lookup resolves exact subject & academic year
+    lk_math = client.get("/api/v1/groups/lookup?board=TEST_BOARD_SYNTHETIC&class_grade=99&subject=Mathematics&batch=26-27", headers=hdr)
+    assert lk_math.status_code == 200 and lk_math.json()["group_invite_link"] == "https://chat.whatsapp.com/SyntheticMaths2627"
+    lk_next = client.get("/api/v1/groups/lookup?board=TEST_BOARD_SYNTHETIC&class_grade=99&subject=Physics&batch=27-28", headers=hdr)
+    assert lk_next.status_code == 200 and lk_next.json()["group_invite_link"] == "https://chat.whatsapp.com/SyntheticPhysics2728"
+
+    # Cleanup synthetic test groups only — never touch real group configurations
+    for cid in created_ids:
+        del_resp = client.delete(f"/api/v1/groups/{cid}", headers=hdr)
+        assert del_resp.status_code == 200
+
+    # Non-admin cannot record WhatsApp consent; admin can record with date and source
+    counselor_tok = create_access_token("counselor", "counselor")
+    r_forbidden = client.post(
+        "/api/v1/students/IA1009/whatsapp-consent",
+        headers={"Authorization": f"Bearer {counselor_tok}"},
+        json={"consent_granted": True, "consent_date": "2026-12-07", "consent_source": "Admission Form"},
+    )
+    assert r_forbidden.status_code == 403
+
 
 def test_google_contact_status_in_dashboard_and_auto_retry():
     import asyncio

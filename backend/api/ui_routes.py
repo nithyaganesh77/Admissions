@@ -1,3 +1,4 @@
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -6,26 +7,68 @@ from typing import Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from api.config import get_settings
 from api.db import get_db_conn
-from api.security import mask_phone, require_role
+from api.security import mask_phone, normalize_indian_phone, require_role
 from integrations.documind import DocuMindClient
+from services.group_directory_service import find_matching_group
 from services.mock_pdf import generate_mock_invoice_pdf
 
 ui_router = APIRouter(prefix="/api/v1", tags=["UI & Dashboard"])
 
 
+WHATSAPP_INVITE_RE = re.compile(r"^https://chat\.whatsapp\.com/[A-Za-z0-9_-]{6,}(?:\?.*)?$")
+
+
+class WhatsAppConsentIn(BaseModel):
+    consent_granted: bool
+    consent_date: str
+    consent_source: str
+
+    @field_validator("consent_date", "consent_source")
+    @classmethod
+    def _require_consent_fields(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Field is required and cannot be empty")
+        return cleaned
+
+
 class GroupDirectoryIn(BaseModel):
     board: str
     class_grade: str
-    subject: str = "All"
-    batch: str = "26-27"
-    group_name: Optional[str] = None
-    whatsapp_group_jid: str
+    subject: str
+    batch: str
+    group_name: str
+    whatsapp_group_jid: Optional[str] = None
     group_invite_link: str
     is_active: bool = True
+
+    @field_validator("board", "class_grade", "subject", "batch", "group_name")
+    @classmethod
+    def _require_non_empty(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Field is required and cannot be empty")
+        return cleaned
+
+    @field_validator("whatsapp_group_jid", mode="before")
+    @classmethod
+    def _optional_jid(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
+
+    @field_validator("group_invite_link")
+    @classmethod
+    def _validate_invite_link(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned or not WHATSAPP_INVITE_RE.match(cleaned):
+            raise ValueError("Invite link must be a valid WhatsApp group link (https://chat.whatsapp.com/...)")
+        return cleaned
 
 
 @ui_router.get("/enquiries", dependencies=[Depends(require_role("admin", "counselor"))])
@@ -179,11 +222,25 @@ async def get_student_profile(ia_number: str):
             )
             logs = cur.fetchall()
 
-            cur.execute(
-                "SELECT whatsapp_group_jid, group_invite_link, subject, batch FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) LIMIT 1",
-                (stu["class_grade"], stu["board"]),
+            grp = find_matching_group(
+                cur,
+                board=stu["board"],
+                class_grade=stu["class_grade"],
+                subjects=stu.get("subjects"),
+                academic_year=stu.get("academic_year"),
             )
-            grp = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                FROM whatsapp_consent_records
+                WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                LIMIT 1
+                """,
+                (stu["parent_phone"],),
+            )
+            consent_rec = cur.fetchone()
 
             cur.execute(
                 "SELECT contact_name AS contact_display_name, resource_name AS google_resource_name, sync_status, synced_at AS updated_at FROM google_contacts_sync WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10) LIMIT 1",
@@ -226,10 +283,66 @@ async def get_student_profile(ia_number: str):
                 "payments": payments,
                 "whatsapp_messages": wa_msgs,
                 "whatsapp_outbox": wa_outbox,
+                "whatsapp_consent_record": consent_rec,
                 "contact_sync": contact_sync,
                 "fee_verification": fee_seen_rows,
                 "timeline": logs,
                 "batch_group": grp,
+            }
+
+
+@ui_router.post("/students/{ia_number}/whatsapp-consent", dependencies=[Depends(require_role("admin"))])
+async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentIn):
+    try:
+        parsed_dt = datetime.fromisoformat(body.consent_date.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid consent_date format; use YYYY-MM-DD.") from exc
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT ia_number, parent_phone FROM students WHERE ia_number = %s LIMIT 1", (ia_number,))
+            stu = cur.fetchone()
+            if not stu:
+                raise HTTPException(status_code=404, detail="Student not found")
+
+            try:
+                norm_phone = normalize_indian_phone(stu["parent_phone"])
+            except ValueError:
+                norm_phone = str(stu["parent_phone"]).strip()
+
+            cur.execute(
+                """
+                INSERT INTO whatsapp_consent_records (
+                    phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (phone) DO UPDATE SET
+                    consent_granted = EXCLUDED.consent_granted,
+                    opt_out = EXCLUDED.opt_out,
+                    consent_source = EXCLUDED.consent_source,
+                    consent_timestamp = EXCLUDED.consent_timestamp,
+                    updated_at = NOW()
+                RETURNING consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                """,
+                (
+                    norm_phone,
+                    body.consent_granted,
+                    not body.consent_granted,
+                    body.consent_source,
+                    parsed_dt,
+                ),
+            )
+            rec = cur.fetchone()
+            cur.execute(
+                "UPDATE students SET whatsapp_consent = %s, updated_at = NOW() WHERE ia_number = %s",
+                (body.consent_granted, ia_number),
+            )
+            return {
+                "ia_number": ia_number,
+                "whatsapp_consent": body.consent_granted,
+                "consent_record": rec,
             }
 
 
@@ -338,7 +451,7 @@ async def get_admission_tracker(ia_number: str):
             "status": "Completed" if grp else "Requires attention",
             "completed_at": iso(stu["created_at"]) if grp else None,
             "explanation": f"Matched Class {stu['class_grade']} {stu['board']} batch group." if grp else f"No batch group configured for Class {stu['class_grade']} {stu['board']}.",
-            "reference": grp["whatsapp_group_jid"] if grp else None,
+            "reference": (grp["whatsapp_group_jid"] or grp.get("group_name") or grp["group_invite_link"]) if grp else None,
         },
         {
             "step": 9,
@@ -656,7 +769,7 @@ async def list_groups():
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active, created_at FROM group_directory ORDER BY board, class_grade, subject"
+                "SELECT id, board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active, created_at FROM group_directory ORDER BY board, class_grade, batch, subject"
             )
             rows = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
             return {"groups": rows}
@@ -668,29 +781,75 @@ async def create_or_update_group(body: GroupDirectoryIn):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO group_directory (board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (class_grade, board) DO UPDATE SET
-                    subject = EXCLUDED.subject,
-                    batch = EXCLUDED.batch,
+                INSERT INTO group_directory (board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active, active)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (board, class_grade, subject, batch) DO UPDATE SET
                     group_name = EXCLUDED.group_name,
-                    whatsapp_group_jid = EXCLUDED.whatsapp_group_jid,
+                    whatsapp_group_jid = COALESCE(EXCLUDED.whatsapp_group_jid, group_directory.whatsapp_group_jid),
                     group_invite_link = EXCLUDED.group_invite_link,
-                    is_active = EXCLUDED.is_active
+                    is_active = EXCLUDED.is_active,
+                    active = EXCLUDED.active
                 RETURNING id, board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active
                 """,
                 (
-                    body.board.strip(),
-                    body.class_grade.strip(),
-                    body.subject.strip(),
-                    body.batch.strip(),
-                    (body.group_name or f"{body.board.strip()} Class {body.class_grade.strip()} ({body.batch.strip()})").strip(),
-                    body.whatsapp_group_jid.strip(),
-                    body.group_invite_link.strip(),
+                    body.board,
+                    body.class_grade,
+                    body.subject,
+                    body.batch,
+                    body.group_name,
+                    body.whatsapp_group_jid,
+                    body.group_invite_link,
+                    body.is_active,
                     body.is_active,
                 ),
             )
             row = cur.fetchone()
+            return {"group": {**row, "id": str(row["id"])}}
+
+
+@ui_router.put("/groups/{group_id}", dependencies=[Depends(require_role("admin"))])
+async def update_group(group_id: str, body: GroupDirectoryIn):
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    UPDATE group_directory
+                    SET board = %s,
+                        class_grade = %s,
+                        subject = %s,
+                        batch = %s,
+                        group_name = %s,
+                        whatsapp_group_jid = COALESCE(%s, whatsapp_group_jid),
+                        group_invite_link = %s,
+                        is_active = %s,
+                        active = %s
+                    WHERE id = %s
+                    RETURNING id, board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active
+                    """,
+                    (
+                        body.board,
+                        body.class_grade,
+                        body.subject,
+                        body.batch,
+                        body.group_name,
+                        body.whatsapp_group_jid,
+                        body.group_invite_link,
+                        body.is_active,
+                        body.is_active,
+                        group_id,
+                    ),
+                )
+            except Exception as exc:
+                if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A group mapping already exists for this Board, Class, Subject, and Batch.",
+                    ) from exc
+                raise
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Group not found")
             return {"group": {**row, "id": str(row["id"])}}
 
 

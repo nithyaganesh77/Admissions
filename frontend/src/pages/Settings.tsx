@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Plus, RefreshCw, RotateCcw, Settings as SettingsIcon, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Pencil, Plus, RefreshCw, RotateCcw, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
 import { apiFetch, formatIST } from '../api';
 import { AuthUser } from '../types';
 
@@ -22,9 +22,11 @@ export default function Settings({ user }: SettingsProps) {
   const [subject, setSubject] = useState('All');
   const [batch, setBatch] = useState('26-27');
   const [groupName, setGroupName] = useState('');
-  const [jid, setJid] = useState('');
   const [inviteLink, setInviteLink] = useState('');
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [savingGroup, setSavingGroup] = useState(false);
+
+  const WHATSAPP_INVITE_RE = /^https:\/\/chat\.whatsapp\.com\/[A-Za-z0-9_-]{6,}(?:\?.*)?$/;
 
   const load = async () => {
     setLoading(true);
@@ -51,27 +53,63 @@ export default function Settings({ user }: SettingsProps) {
     load();
   }, [user.token]);
 
+  const resetGroupForm = () => {
+    setEditingGroupId(null);
+    setBoard('CBSE');
+    setClassGrade('10');
+    setSubject('All');
+    setBatch('26-27');
+    setGroupName('');
+    setInviteLink('');
+  };
+
+  const handleEditGroup = (g: any) => {
+    setError(null);
+    setEditingGroupId(String(g.id));
+    setBoard(g.board || '');
+    setClassGrade(g.class_grade || '');
+    setSubject(g.subject || 'All');
+    setBatch(g.batch || '26-27');
+    setGroupName(g.group_name || '');
+    setInviteLink(g.group_invite_link || '');
+  };
+
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanBoard = board.trim();
+    const cleanClass = classGrade.trim();
+    const cleanSubject = subject.trim();
+    const cleanBatch = batch.trim();
+    const cleanGroupName = groupName.trim();
+    const cleanInviteLink = inviteLink.trim();
+
+    if (!cleanBoard || !cleanClass || !cleanSubject || !cleanBatch || !cleanGroupName || !cleanInviteLink) {
+      setError('Board, Class, Subject, Batch, Group Name, and Invite Link are all required.');
+      return;
+    }
+    if (!WHATSAPP_INVITE_RE.test(cleanInviteLink)) {
+      setError('Invite Link must be a valid WhatsApp group invitation URL (https://chat.whatsapp.com/...).');
+      return;
+    }
+
     setSavingGroup(true);
     setError(null);
     try {
-      await apiFetch('/groups', user.token, {
-        method: 'POST',
+      const endpoint = editingGroupId ? `/groups/${encodeURIComponent(editingGroupId)}` : '/groups';
+      const method = editingGroupId ? 'PUT' : 'POST';
+      await apiFetch(endpoint, user.token, {
+        method,
         body: JSON.stringify({
-          board,
-          class_grade: classGrade,
-          subject,
-          batch,
-          group_name: groupName.trim() || `${board} Class ${classGrade} (${batch})`,
-          whatsapp_group_jid: jid,
-          group_invite_link: inviteLink,
+          board: cleanBoard,
+          class_grade: cleanClass,
+          subject: cleanSubject,
+          batch: cleanBatch,
+          group_name: cleanGroupName,
+          group_invite_link: cleanInviteLink,
           is_active: true,
         }),
       });
-      setGroupName('');
-      setJid('');
-      setInviteLink('');
+      resetGroupForm();
       await load();
     } catch (err: any) {
       setError(err?.message || 'Failed to save WhatsApp batch group.');
@@ -232,14 +270,15 @@ export default function Settings({ user }: SettingsProps) {
           </p>
         </div>
 
-        <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
+        <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
           <input
             type="text"
             required
             value={board}
             onChange={(e) => setBoard(e.target.value)}
             placeholder="Board (CBSE)"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            aria-label="Board"
+            className="lg:col-span-2 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
             type="text"
@@ -247,54 +286,74 @@ export default function Settings({ user }: SettingsProps) {
             value={classGrade}
             onChange={(e) => setClassGrade(e.target.value)}
             placeholder="Class (10)"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            aria-label="Class"
+            className="lg:col-span-2 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
           <input
             type="text"
             required
+            list="subject-options"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            placeholder="Subject (All/P/M/B)"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            placeholder="Subject (All/Physics/Mathematics/Both)"
+            aria-label="Subject"
+            className="lg:col-span-2 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
+          <datalist id="subject-options">
+            <option value="All" />
+            <option value="Physics" />
+            <option value="Mathematics" />
+            <option value="Both" />
+          </datalist>
           <input
             type="text"
             required
+            list="batch-options"
             value={batch}
             onChange={(e) => setBatch(e.target.value)}
             placeholder="Batch (26-27)"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            aria-label="Batch"
+            className="lg:col-span-2 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
-          <input
-            type="text"
-            value={groupName}
-            onChange={(e) => setGroupName(e.target.value)}
-            placeholder="Group Name"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-          />
+          <datalist id="batch-options">
+            <option value="26-27" />
+            <option value="27-28" />
+          </datalist>
           <input
             type="text"
             required
-            value={jid}
-            onChange={(e) => setJid(e.target.value)}
-            placeholder="Group JID"
-            className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+            value={groupName}
+            onChange={(e) => setGroupName(e.target.value)}
+            placeholder="Group Name"
+            aria-label="Group Name"
+            className="sm:col-span-2 lg:col-span-4 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
           />
-          <div className="flex gap-2">
-            <input
-              type="url"
-              required
-              value={inviteLink}
-              onChange={(e) => setInviteLink(e.target.value)}
-              placeholder="Invite URL"
-              className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-            />
+          <input
+            type="url"
+            required
+            value={inviteLink}
+            onChange={(e) => setInviteLink(e.target.value)}
+            placeholder="WhatsApp Invite Link (https://chat.whatsapp.com/...)"
+            aria-label="WhatsApp Invite Link"
+            className="sm:col-span-2 lg:col-span-9 w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white font-mono"
+          />
+          <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-end gap-2">
+            {editingGroupId && (
+              <button
+                type="button"
+                onClick={resetGroupForm}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold shrink-0"
+              >
+                <X className="h-3.5 w-3.5" /> Cancel
+              </button>
+            )}
             <button
               type="submit"
               disabled={savingGroup}
-              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
+              className="inline-flex items-center gap-1 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
             >
-              <Plus className="h-3.5 w-3.5" /> Save
+              {editingGroupId ? <CheckCircle2 className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+              {editingGroupId ? 'Update' : 'Save'}
             </button>
           </div>
         </form>
@@ -337,11 +396,20 @@ export default function Settings({ user }: SettingsProps) {
                         {g.is_active !== false ? 'Active' : 'Inactive'}
                       </span>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate max-w-[220px]">
+                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate min-w-[260px] max-w-[420px]">
                       {g.group_invite_link}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
                       <button
+                        type="button"
+                        onClick={() => handleEditGroup(g)}
+                        className="p-1.5 rounded text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 mr-1"
+                        title="Edit group"
+                      >
+                        <Pencil className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handleDeleteGroup(g.id)}
                         className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
                         title="Delete group"

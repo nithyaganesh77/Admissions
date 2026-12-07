@@ -21,25 +21,65 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [consentGranted, setConsentGranted] = useState(true);
+  const [consentDate, setConsentDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [consentSource, setConsentSource] = useState('Written Admission Form');
+  const [savingConsent, setSavingConsent] = useState(false);
+  const [consentMsg, setConsentMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
+  const loadStudent = async () => {
     setLoading(true);
     setError(null);
-    apiFetch(`/students/${encodeURIComponent(iaNumber)}`, user.token)
-      .then((res) => {
-        if (active) setData(res);
-      })
-      .catch((err: any) => {
-        if (active) setError(err?.message || 'Failed to load student details.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+    try {
+      const res = await apiFetch(`/students/${encodeURIComponent(iaNumber)}`, user.token);
+      setData(res);
+      if (res?.whatsapp_consent_record) {
+        setConsentGranted(Boolean(res.whatsapp_consent_record.consent_granted && !res.whatsapp_consent_record.opt_out));
+        if (res.whatsapp_consent_record.consent_source) {
+          setConsentSource(res.whatsapp_consent_record.consent_source);
+        }
+        if (res.whatsapp_consent_record.consent_timestamp) {
+          setConsentDate(String(res.whatsapp_consent_record.consent_timestamp).slice(0, 10));
+        }
+      } else {
+        setConsentGranted(Boolean(res?.student?.whatsapp_consent));
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load student details.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadStudent();
   }, [iaNumber, user.token]);
+
+  const handleSaveConsent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consentDate || !consentSource.trim()) {
+      setConsentMsg('Consent date and source are required.');
+      return;
+    }
+    setSavingConsent(true);
+    setConsentMsg(null);
+    try {
+      await apiFetch(`/students/${encodeURIComponent(iaNumber)}/whatsapp-consent`, user.token, {
+        method: 'POST',
+        body: JSON.stringify({
+          consent_granted: consentGranted,
+          consent_date: consentDate,
+          consent_source: consentSource.trim(),
+        }),
+      });
+      setConsentMsg('WhatsApp consent recorded.');
+      await loadStudent();
+    } catch (err: any) {
+      setConsentMsg(err?.message || 'Failed to record WhatsApp consent.');
+    } finally {
+      setSavingConsent(false);
+    }
+  };
 
   if (loading) {
     return <div className="py-12 text-center text-sm text-slate-500">Loading student profile...</div>;
@@ -65,6 +105,7 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const payments = data.payments || [];
   const contactSync = data.contact_sync;
   const waOutbox = data.whatsapp_outbox || [];
+  const waConsentRec = data.whatsapp_consent_record;
   const feeVerification = data.fee_verification || [];
   const batchGroup = data.batch_group;
 
@@ -202,10 +243,27 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
           </div>
         </div>
 
-        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-1.5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
-            <MessageSquare className="h-4 w-4 text-emerald-600" />
-            WhatsApp Group Invite
+        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+              <MessageSquare className="h-4 w-4 text-emerald-600" />
+              WhatsApp Group Invite
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                waConsentRec?.opt_out
+                  ? 'bg-rose-50 text-rose-700'
+                  : s.whatsapp_consent || waConsentRec?.consent_granted
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'bg-amber-50 text-amber-800'
+              }`}
+            >
+              {waConsentRec?.opt_out
+                ? 'Opted Out'
+                : s.whatsapp_consent || waConsentRec?.consent_granted
+                ? 'Consent Granted'
+                : 'Consent Not Granted'}
+            </span>
           </div>
           <div className="text-xs text-slate-800 font-medium">
             {batchGroup ? `${batchGroup.board} Class ${batchGroup.class_grade} (${batchGroup.batch || '26-27'})` : 'No batch group matched'}
@@ -213,6 +271,55 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
           <div className="text-[11px] text-slate-500">
             {waOutbox[0] ? `Outbox: ${waOutbox[0].status}` : 'Not queued (held / pending authorization)'}
           </div>
+          {waConsentRec && (
+            <div className="text-[11px] text-slate-500">
+              Source: {waConsentRec.consent_source || 'N/A'}
+              {waConsentRec.consent_timestamp ? ` · ${formatDateIN(waConsentRec.consent_timestamp)}` : ''}
+            </div>
+          )}
+          {user.role === 'admin' && (
+            <form onSubmit={handleSaveConsent} className="pt-2 mt-2 border-t border-slate-100 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-700">Record WhatsApp Consent (Admin)</div>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={consentGranted ? 'granted' : 'revoked'}
+                  onChange={(e) => setConsentGranted(e.target.value === 'granted')}
+                  aria-label="WhatsApp consent decision"
+                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="granted">Consent Granted</option>
+                  <option value="revoked">Not Granted / Opt-Out</option>
+                </select>
+                <input
+                  type="date"
+                  required
+                  value={consentDate}
+                  onChange={(e) => setConsentDate(e.target.value)}
+                  aria-label="Consent date"
+                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                />
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={consentSource}
+                  onChange={(e) => setConsentSource(e.target.value)}
+                  placeholder="Consent source (e.g. Admission Form)"
+                  aria-label="Consent source"
+                  className="flex-1 min-w-0 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                />
+                <button
+                  type="submit"
+                  disabled={savingConsent}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
+                >
+                  {savingConsent ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+              {consentMsg && <div className="text-[11px] text-indigo-700">{consentMsg}</div>}
+            </form>
+          )}
         </div>
       </div>
 

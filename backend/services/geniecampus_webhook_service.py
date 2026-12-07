@@ -479,11 +479,14 @@ async def process_geniecampus_webhook_event(
                         (ia_number, group_key),
                     )
                     existing_invite = cur.fetchone()
-                    cur.execute(
-                        "SELECT group_invite_link FROM group_directory WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) AND active = TRUE LIMIT 1",
-                        (student_row["class_grade"], student_row["board"]),
+                    from services.group_directory_service import find_matching_group
+                    grp_row = find_matching_group(
+                        cur,
+                        board=student_row["board"],
+                        class_grade=student_row["class_grade"],
+                        subjects=student_row.get("subjects"),
+                        academic_year=student_row.get("academic_year"),
                     )
-                    grp_row = cur.fetchone()
 
             from services.payment_first_sync_service import is_historical_student
             if is_historical_student(ia_number):

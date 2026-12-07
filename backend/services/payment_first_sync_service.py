@@ -400,9 +400,27 @@ def upsert_paid_student_pending_verification(
 
     with get_db_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, documind_receipt_no FROM students WHERE ia_number = %s LIMIT 1", (roll_no,))
+            cur.execute(
+                """
+                SELECT consent_granted, opt_out
+                FROM whatsapp_consent_records
+                WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                LIMIT 1
+                """,
+                (parent_phone,),
+            )
+            consent_rec = cur.fetchone()
+            authoritative_consent = bool(consent_rec and consent_rec.get("consent_granted") and not consent_rec.get("opt_out"))
+
+            cur.execute("SELECT id, documind_receipt_no, whatsapp_consent FROM students WHERE ia_number = %s LIMIT 1", (roll_no,))
             existing = cur.fetchone()
             if existing:
+                effective_existing_consent = (
+                    authoritative_consent
+                    if consent_rec is not None
+                    else bool(existing.get("whatsapp_consent"))
+                )
                 cur.execute(
                     """
                     UPDATE students
@@ -411,11 +429,12 @@ def upsert_paid_student_pending_verification(
                         payment_status = %s,
                         next_due_date = %s,
                         onboarding_status = %s,
+                        whatsapp_consent = %s,
                         updated_at = NOW()
                     WHERE ia_number = %s
                     RETURNING ia_number, agreed_fee, paid_amount, balance_fee, payment_status, next_due_date, onboarding_status
                     """,
-                    (agreed, paid, pay_status, due_val, pending_msg, roll_no),
+                    (agreed, paid, pay_status, due_val, pending_msg, effective_existing_consent, roll_no),
                 )
                 return dict(cur.fetchone())
 
@@ -433,7 +452,7 @@ def upsert_paid_student_pending_verification(
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s,
                     3, %s, 'Converted', %s,
-                    %s, FALSE, %s,
+                    %s, %s, %s,
                     %s, %s
                 )
                 RETURNING ia_number, agreed_fee, paid_amount, balance_fee, payment_status, next_due_date, onboarding_status
@@ -453,6 +472,7 @@ def upsert_paid_student_pending_verification(
                     due_val,
                     pay_status,
                     pending_msg,
+                    authoritative_consent,
                     f"GC-FEE-{fee_id}",
                     tok_hash,
                     tok_exp,
@@ -1078,10 +1098,16 @@ async def _complete_post_receipt_onboarding(
         if not contact_ok:
             wa_status = "held_contact_pending"
         else:
-            from integrations.google_contacts import _derive_subject_code, _short_year
-            subj_code = _derive_subject_code(subjects) or "All"
-            resolved_batch = str(batch or (f"{_short_year(year_from)}-{_short_year(year_to)}" if year_from and year_to else "")).strip()
-            group_key = f"{class_grade}|{board}".lower()
+            from services.group_directory_service import find_matching_group, resolve_batch_label, subject_candidates
+
+            subj_code, _ = subject_candidates(subjects)
+            resolved_batch = resolve_batch_label(
+                batch=batch,
+                academic_year_from=year_from,
+                academic_year_to=year_to,
+                academic_year=student_row.get("academic_year"),
+            )
+            group_key = f"{board}|{class_grade}|{subj_code}|{resolved_batch}".lower()
             with get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -1091,18 +1117,29 @@ async def _complete_post_receipt_onboarding(
                     already_invited = cur.fetchone() is not None
                     cur.execute(
                         """
-                        SELECT group_invite_link FROM group_directory
-                        WHERE LOWER(class_grade) = LOWER(%s)
-                          AND LOWER(board) = LOWER(%s)
-                          AND is_active = TRUE
-                          AND (LOWER(COALESCE(subject, 'All')) IN (LOWER(%s), 'all'))
-                          AND (%s = '' OR LOWER(COALESCE(batch, %s)) = LOWER(%s))
-                        ORDER BY CASE WHEN LOWER(COALESCE(subject, 'All')) = LOWER(%s) THEN 0 ELSE 1 END
+                        SELECT consent_granted, opt_out
+                        FROM whatsapp_consent_records
+                        WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                            = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
                         LIMIT 1
                         """,
-                        (class_grade, board, subj_code, resolved_batch, resolved_batch, resolved_batch, subj_code),
+                        (student_row["parent_phone"],),
                     )
-                    grp_row = cur.fetchone()
+                    consent_rec = cur.fetchone()
+                    grp_row = find_matching_group(
+                        cur,
+                        board=board,
+                        class_grade=class_grade,
+                        subjects=subjects,
+                        batch=resolved_batch,
+                    )
+            if consent_rec and consent_rec.get("opt_out"):
+                effective_consent = False
+            elif consent_rec is not None:
+                effective_consent = bool(consent_rec.get("consent_granted")) or bool(student_row.get("whatsapp_consent"))
+            else:
+                effective_consent = bool(student_row.get("whatsapp_consent"))
+
             if already_invited:
                 wa_status = "skipped_already_invited"
             elif not grp_row or not grp_row.get("group_invite_link"):
@@ -1118,7 +1155,8 @@ async def _complete_post_receipt_onboarding(
                         student_row["ia_number"],
                         grp_row["group_invite_link"],
                     ],
-                    consent_granted=bool(student_row.get("whatsapp_consent")),
+                    consent_granted=effective_consent,
+                    ia_number=student_row["ia_number"],
                     idempotency_key=f"wa-grp:{student_row['ia_number']}:{group_key}",
                 )
                 wa_status = str(wa_resp.get("status") or "skipped")

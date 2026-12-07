@@ -269,22 +269,35 @@ async def mark_enquiry_reminded_disabled(enquiry_id: str):
 
 
 @router.get("/groups/lookup", dependencies=[Depends(require_api_key_or_user)])
-async def lookup_batch_group(class_grade: str, board: str):
+async def lookup_batch_group(
+    class_grade: str,
+    board: str,
+    subject: Optional[str] = None,
+    batch: Optional[str] = None,
+):
+    from services.group_directory_service import find_matching_group
+
     with get_db_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT class_grade, board, whatsapp_group_jid, group_invite_link
-                FROM group_directory
-                WHERE LOWER(class_grade) = LOWER(%s) AND LOWER(board) = LOWER(%s) AND active = TRUE
-                LIMIT 1
-                """,
-                (class_grade, board),
+            row = find_matching_group(
+                cur,
+                board=board,
+                class_grade=class_grade,
+                subjects=subject,
+                batch=batch,
             )
-            row = cur.fetchone()
             if not row:
                 return {"found": False, "class_grade": class_grade, "board": board, "group_invite_link": None}
-            return {"found": True, **row}
+            return {
+                "found": True,
+                "class_grade": row["class_grade"],
+                "board": row["board"],
+                "subject": row.get("subject"),
+                "batch": row.get("batch"),
+                "group_name": row.get("group_name"),
+                "whatsapp_group_jid": row.get("whatsapp_group_jid"),
+                "group_invite_link": row["group_invite_link"],
+            }
 
 
 # --- Admission & Payment Endpoints ---
