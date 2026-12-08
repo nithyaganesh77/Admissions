@@ -364,6 +364,9 @@ async def confirm_admission(body: AdmissionConfirmIn):
 
 @router.post("/payments/installment", dependencies=[Depends(require_api_key)])
 async def add_installment(body: InstallmentIn):
+    from services.payment_first_sync_service import is_historical_student
+    if is_historical_student(body.ia_number):
+        raise HTTPException(status_code=403, detail=f"Historical student {body.ia_number} is protected from automatic onboarding/payment triggers.")
     try:
         return record_subsequent_installment(body.model_dump())
     except LookupError as exc:
@@ -376,6 +379,9 @@ async def add_installment(body: InstallmentIn):
 @router.post("/receipts/generate", dependencies=[Depends(require_api_key)])
 @router.post("/invoices/generate", dependencies=[Depends(require_api_key)])
 async def generate_receipt(body: InvoiceRequestIn):
+    from services.payment_first_sync_service import is_historical_student
+    if is_historical_student(body.ia_number):
+        raise HTTPException(status_code=403, detail=f"Historical student {body.ia_number} is protected from automatic DocuMind document generation.")
     settings = get_settings()
     if body.simulate_failure and settings.test_mode:
         raise HTTPException(status_code=502, detail="Simulated DocuMind AI API failure (TEST_MODE)")
@@ -849,8 +855,15 @@ async def trigger_n8n_demo_disabled():
 
 @router.post("/logs/{log_id}/retry", dependencies=[Depends(require_role("admin"))])
 async def retry_failed_log(log_id: int, user: dict = Depends(require_role("admin"))):
+    from services.payment_first_sync_service import is_historical_student
     with get_db_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT id, workflow_name, ia_number FROM automation_logs WHERE id = %s LIMIT 1", (log_id,))
+            existing_log = cur.fetchone()
+            if not existing_log:
+                raise HTTPException(status_code=404, detail="Log entry not found")
+            if existing_log.get("ia_number") and is_historical_student(existing_log["ia_number"]):
+                raise HTTPException(status_code=403, detail=f"Historical student {existing_log['ia_number']} retry is permanently blocked.")
             cur.execute(
                 """
                 UPDATE automation_logs
@@ -861,8 +874,6 @@ async def retry_failed_log(log_id: int, user: dict = Depends(require_role("admin
                 (log_id,),
             )
             row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Log entry not found")
     _write_audit(user["username"], user["role"], "retry_workflow", f"log:{log_id}", details=row)
     return {"status": "retrying", "log": row}
 

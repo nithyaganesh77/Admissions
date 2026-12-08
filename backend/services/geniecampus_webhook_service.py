@@ -292,10 +292,35 @@ async def process_geniecampus_webhook_event(
             )
             out_of_order_held = not admission_confirmed
 
+            from services.payment_first_sync_service import is_historical_student
+            if is_historical_student(ia_number):
+                if existing_student:
+                    new_paid_hist = float(existing_student["paid_amount"] or 0) + paid_amt
+                    new_bal_hist = max(total_fee - new_paid_hist, 0.0)
+                    pstat_hist = "Paid" if new_bal_hist <= 0 else "Partial"
+                    with get_db_conn() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                UPDATE students
+                                SET agreed_fee = %s,
+                                    paid_amount = %s,
+                                    payment_status = %s,
+                                    next_due_date = %s,
+                                    is_historical = TRUE,
+                                    updated_at = NOW()
+                                WHERE ia_number = %s
+                                """,
+                                (total_fee, new_paid_hist, pstat_hist, data.get("next_payment_due_date"), ia_number),
+                            )
+                return {
+                    "status": "blocked_historical_student",
+                    "ia_number": ia_number,
+                    "documind_receipt_no": None,
+                    "whatsapp_invite_status": "skipped_historical_student",
+                }
+
             if not existing_student:
-                from services.payment_first_sync_service import is_historical_student
-                if is_historical_student(ia_number):
-                    raise ValueError(f"Blocked by historical student protection: cannot onboard historical student {ia_number}")
                 adm_res = confirm_admission_and_first_payment({
                     "ia_number": ia_number,
                     "student_name": data.get("student_name") or "Student",

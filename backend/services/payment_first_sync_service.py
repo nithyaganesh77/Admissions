@@ -488,6 +488,13 @@ async def sync_confirmed_payments(
     whatsapp_client: WhatsAppClient | None = None,
 ) -> dict[str, Any]:
     state = get_payment_sync_state()
+    if not state.get("historical_baseline_captured"):
+        return {
+            "status": "baseline_required",
+            "new_payments": 0,
+            "error": "Final historical cutover baseline must be captured before payment polling.",
+        }
+
     if not state.get("baseline_initialized"):
         base_res = initialize_payment_baseline(conn_factory=conn_factory)
         if base_res.get("status") == "failed":
@@ -703,6 +710,79 @@ async def sync_confirmed_payments(
             continue
 
         is_first_payment = existing_student is None or existing_pay_cnt == 0
+
+        # Strict New-Record-Only Automation: existing/historical students ONLY receive
+        # dashboard and payment balance updates — never DocuMind, Google Contacts, WhatsApp, or onboarding.
+        if historical:
+            bal_only = max(agreed_fee_val - float(curr_paid), 0.0)
+            pstat_only = "Paid" if bal_only <= 0 else "Partial"
+            if existing_student is None:
+                upsert_paid_student_pending_verification(
+                    fee_id=fid,
+                    roll_no=r_no,
+                    student_name=s_name or "Student",
+                    parent_name=s_pname or "Parent",
+                    raw_phone=s_phone or s_sec or "9000000000",
+                    secondary_contact=s_sec,
+                    class_grade=class_grade,
+                    board=board,
+                    subjects=subjects,
+                    total_fee=agreed_fee_val,
+                    fee_paid=float(curr_paid),
+                    next_due=next_due_str,
+                )
+            else:
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE students
+                            SET agreed_fee = %s,
+                                paid_amount = %s,
+                                payment_status = %s,
+                                next_due_date = %s,
+                                academic_year = COALESCE(%s, academic_year),
+                                is_historical = TRUE,
+                                updated_at = NOW()
+                            WHERE ia_number = %s
+                            """,
+                            (agreed_fee_val, float(curr_paid), pstat_only, None if bal_only <= 0 else next_due_str, acad_year, r_no),
+                        )
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO payment_first_fee_seen (
+                            remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee,
+                            last_delta, receipt_verification_status, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, 'Historical Balance Updated (Dashboard Only)', NOW())
+                        ON CONFLICT (remote_fee_id) DO UPDATE
+                            SET fee_paid = EXCLUDED.fee_paid,
+                                previous_fee_paid = EXCLUDED.previous_fee_paid,
+                                total_fee = EXCLUDED.total_fee,
+                                last_delta = EXCLUDED.last_delta,
+                                receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                updated_at = NOW()
+                        """,
+                        (fid, r_no, curr_paid, prev_for_ack, tot_fee_int, new_payment_amt),
+                    )
+                    cur.execute("UPDATE payment_first_sync_state SET synced_count = synced_count + 1 WHERE id = 1")
+            processed += 1
+            results.append(
+                {
+                    "fee_id": fid,
+                    "ia_number": r_no,
+                    "event_ref": event_ref,
+                    "is_first_payment": False,
+                    "new_payment": new_payment_amt,
+                    "receipt_no": None,
+                    "contact_sync_status": "Not Applicable (Historical)",
+                    "whatsapp_invite_status": "skipped_historical_student",
+                    "balance_fee": bal_only,
+                }
+            )
+            continue
 
         if existing_student is None:
             adm_res = confirm_admission_and_first_payment(

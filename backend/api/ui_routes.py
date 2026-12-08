@@ -1231,8 +1231,15 @@ async def get_geniecampus_readonly_status():
 
 @ui_router.post("/automation/jobs/{job_id}/retry", dependencies=[Depends(require_role("admin"))])
 async def retry_automation_job(job_id: int):
+    from services.payment_first_sync_service import is_historical_student
     with get_db_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT id, job_type, ia_number FROM automation_jobs WHERE id = %s LIMIT 1", (job_id,))
+            existing_job = cur.fetchone()
+            if not existing_job:
+                raise HTTPException(status_code=404, detail="Automation job not found")
+            if existing_job.get("ia_number") and is_historical_student(existing_job["ia_number"]):
+                raise HTTPException(status_code=403, detail=f"Historical student {existing_job['ia_number']} retry is permanently blocked.")
             cur.execute(
                 """
                 UPDATE automation_jobs
@@ -1250,8 +1257,6 @@ async def retry_automation_job(job_id: int):
                 (job_id,),
             )
             row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Automation job not found")
             return {"job": dict(row)}
 
 

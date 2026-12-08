@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from api.config import get_settings
 from api.db import get_db_conn
 from api.main import app
+from api.security import create_access_token
 from services.payment_first_sync_service import (
     is_historical_student,
     resume_post_receipt_onboarding,
@@ -71,6 +72,56 @@ def test_historical_protection_cannot_be_bypassed_by_api_or_resume():
     )
     assert r3.status_code == 403
 
+    # Manual DocuMind receipt & installment triggers must also return 403 for IA100
+    r4 = client.post(
+        "/api/v1/receipts/generate",
+        headers=HEADERS,
+        json={
+            "ia_number": "IA100",
+            "customer_name": "Parent",
+            "customer_phone": "+917584212364",
+            "amount_paid": 1000,
+            "agreed_fee": 10000,
+            "balance_fee": 9000,
+            "total_terms": 3,
+            "transaction_ref": f"BYPASS-REC-{uuid.uuid4().hex[:6]}",
+        },
+    )
+    assert r4.status_code == 403
+
+    r5 = client.post(
+        "/api/v1/payments/installment",
+        headers=HEADERS,
+        json={
+            "ia_number": "IA100",
+            "amount": 1000,
+            "transaction_ref": f"BYPASS-INST-{uuid.uuid4().hex[:6]}",
+        },
+    )
+    assert r5.status_code == 403
+
+    # Retry endpoints must also block historical student IA100
+    admin_hdr = {"Authorization": f"Bearer {create_access_token('admin', 'admin')}"}
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO automation_logs (workflow_name, ia_number, status, error_message) VALUES ('test_hist', 'IA100', 'error', 'hist') RETURNING id"
+            )
+            log_id = cur.fetchone()["id"]
+            cur.execute(
+                "INSERT INTO automation_jobs (job_type, idempotency_key, ia_number, status) VALUES ('post_receipt_onboarding', %s, 'IA100', 'failed') RETURNING id",
+                (f"hist-retry-{uuid.uuid4().hex[:6]}",),
+            )
+            job_id = cur.fetchone()["id"]
+    try:
+        assert client.post(f"/api/v1/logs/{log_id}/retry", headers=admin_hdr).status_code == 403
+        assert client.post(f"/api/v1/automation/jobs/{job_id}/retry", headers=admin_hdr).status_code == 403
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM automation_logs WHERE id = %s", (log_id,))
+                cur.execute("DELETE FROM automation_jobs WHERE id = %s", (job_id,))
+
 
 def test_historical_unpaid_and_subsequent_payment_never_create_contact_or_wa(monkeypatch):
     hist_roll = f"IA-HIST-{uuid.uuid4().hex[:6].upper()}"
@@ -125,8 +176,11 @@ def test_historical_unpaid_and_subsequent_payment_never_create_contact_or_wa(mon
             wa_calls.append(kwargs)
             return {"status": "sent"}
 
+    dm_calls = []
+
     class _FakeDM:
         async def create_receipt(self, payload):
+            dm_calls.append(payload)
             return {"document_id": f"doc-{uuid.uuid4().hex[:8]}", "receipt_number": f"MOCK-ACK-{uuid.uuid4().hex[:6]}"}
 
     settings = get_settings()
@@ -146,13 +200,15 @@ def test_historical_unpaid_and_subsequent_payment_never_create_contact_or_wa(mon
         assert r0["new_payments"] == 0
         assert len(contact_calls) == 0 and len(wa_calls) == 0
 
-        # 2. Historical student later pays 5000 -> fees updated + ack generated, NEVER contact or WA
+        # 2. Historical student later pays 5000 -> dashboard/balance updated ONLY, NEVER DocuMind, contact, or WA
         state["fee_paid"] = 5000
         r1 = asyncio.run(sync_confirmed_payments(conn_factory=lambda: _FakeConn(), documind_client=_FakeDM(), contacts_client=_FakeGC(), whatsapp_client=_FakeWA()))
         assert r1["new_payments"] == 1
+        assert r1["results"][0]["receipt_no"] is None
+        assert r1["results"][0]["balance_fee"] == 15000.0
         assert r1["results"][0]["contact_sync_status"] == "Not Applicable (Historical)"
         assert r1["results"][0]["whatsapp_invite_status"] == "skipped_historical_student"
-        assert len(contact_calls) == 0 and len(wa_calls) == 0
+        assert len(dm_calls) == 0 and len(contact_calls) == 0 and len(wa_calls) == 0
 
         # 3. Historical failed contact retry remains blocked
         with get_db_conn() as conn:
