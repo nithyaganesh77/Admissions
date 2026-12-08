@@ -205,7 +205,7 @@ class WhatsAppClient:
                         (idempotency_key,),
                     )
                     existing = cur.fetchone()
-                    if existing and existing["status"] in ("api_accepted", "delivered", "read", "sent"):
+                    if existing and existing["status"] in ("api_accepted", "delivered", "read", "sent", "needs_reconciliation"):
                         return {
                             "status": "duplicate_prevented",
                             "outbox_id": str(existing["id"]),
@@ -235,6 +235,10 @@ class WhatsAppClient:
 
         wa_phone = to_phone.lstrip("+")
 
+        # Never expose public PDF URLs for payment_acknowledgement; require Media API bytes upload.
+        if template_name == "payment_acknowledgement":
+            document_url = None
+
         # 3. Mock mode
         if self.mode == "mock":
             wamid = f"wamid.mock.{template_name}.{wa_phone[-4:]}"
@@ -257,6 +261,8 @@ class WhatsAppClient:
                 "template_name": template_name,
                 "params": body_params,
                 "document_url": document_url,
+                "has_document_bytes": bool(document_bytes),
+                "document_filename": document_filename,
             }
 
         # 4. Remote test safety gates
@@ -297,6 +303,24 @@ class WhatsAppClient:
             }
 
         # 5. Build Meta Cloud API payload (prefer Media upload for private PDFs)
+        if template_name == "payment_acknowledgement" and not document_bytes:
+            outbox_id = self._record_outbox(
+                idempotency_key=idem_key,
+                ia_number=ia_number,
+                masked_phone=masked,
+                template_name=template_name,
+                body_params=body_params,
+                document_id=document_id,
+                status="failed",
+                last_error="PDF bytes required for private Media API upload",
+            )
+            return {
+                "status": "failed_missing_pdf_bytes",
+                "mode": self.mode,
+                "outbox_id": outbox_id,
+                "template_name": template_name,
+            }
+
         components: list[dict[str, Any]] = []
         if document_bytes:
             media_id = await self._upload_media_pdf(document_bytes, document_filename or "receipt.pdf")
@@ -358,7 +382,28 @@ class WhatsAppClient:
                     "message_id": msg_id,
                     "template_name": template_name,
                 }
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, httpx.HTTPStatusError) as exc:
+            except httpx.TimeoutException as exc:
+                # Uncertain outcome after request dispatch: flag for reconciliation instead of blindly retrying.
+                reason = f"Uncertain Meta API timeout; manual reconciliation required ({exc})"
+                outbox_id = self._record_outbox(
+                    idempotency_key=idem_key,
+                    ia_number=ia_number,
+                    masked_phone=masked,
+                    template_name=template_name,
+                    body_params=body_params,
+                    document_id=document_id,
+                    status="needs_reconciliation",
+                    last_error=reason[:400],
+                    next_retry_at=None,
+                )
+                return {
+                    "status": "needs_reconciliation",
+                    "mode": self.mode,
+                    "outbox_id": outbox_id,
+                    "template_name": template_name,
+                    "error": reason[:300],
+                }
+            except (httpx.ConnectError, httpx.NetworkError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
                     break

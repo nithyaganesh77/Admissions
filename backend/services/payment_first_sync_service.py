@@ -975,18 +975,26 @@ async def sync_confirmed_payments(
                 )
 
         if receipt_ok:
-            contact_status, wa_status = await _complete_post_receipt_onboarding(
+            contact_status, wa_pdf_status, wa_status = await _complete_post_receipt_onboarding_with_pdf(
                 student_row=student_row,
                 subjects=subjects,
                 year_from=year_from,
                 year_to=year_to,
                 batch=batch,
                 is_first_payment=is_first_payment,
+                doc_id=doc_id,
+                receipt_no=receipt_no,
+                event_ref=event_ref,
+                payment_amount=paid_amt_val,
+                balance_fee=balance_val,
+                next_due_date=next_due_str,
+                documind_client=dm,
                 contacts_client=gc,
                 whatsapp_client=wa,
             )
         else:
             contact_status = "Held (Acknowledgement Pending)"
+            wa_pdf_status = "held_acknowledgement_pending"
             wa_status = "held_acknowledgement_pending" if is_first_payment else "skipped_subsequent_payment"
 
         with get_db_conn() as conn:
@@ -1005,6 +1013,7 @@ async def sync_confirmed_payments(
                 "new_payment": new_payment_amt,
                 "receipt_no": receipt_no or None,
                 "contact_sync_status": contact_status,
+                "whatsapp_pdf_status": wa_pdf_status,
                 "whatsapp_invite_status": wa_status,
                 "balance_fee": balance_val,
             }
@@ -1092,7 +1101,113 @@ async def retry_failed_google_contacts(
     return retried
 
 
-async def _complete_post_receipt_onboarding(
+def _resolve_effective_whatsapp_consent(parent_phone: str, student_consent: Any) -> bool:
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT consent_granted, opt_out
+                FROM whatsapp_consent_records
+                WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                LIMIT 1
+                """,
+                (parent_phone,),
+            )
+            consent_rec = cur.fetchone()
+    if consent_rec and consent_rec.get("opt_out"):
+        return False
+    if consent_rec is not None:
+        return bool(consent_rec.get("consent_granted")) or bool(student_consent)
+    return bool(student_consent)
+
+
+async def _deliver_whatsapp_payment_acknowledgement(
+    *,
+    student_row: dict[str, Any],
+    doc_id: str | None,
+    receipt_no: str | None,
+    event_ref: str,
+    payment_amount: float,
+    balance_fee: float,
+    next_due_date: str | None,
+    documind_client: DocuMindClient | None = None,
+    whatsapp_client: WhatsAppClient | None = None,
+) -> str:
+    if is_historical_student(student_row.get("ia_number")):
+        return "skipped_historical_student"
+
+    dm = documind_client or DocuMindClient()
+    wa = whatsapp_client or WhatsAppClient()
+    effective_consent = _resolve_effective_whatsapp_consent(
+        student_row["parent_phone"],
+        student_row.get("whatsapp_consent"),
+    )
+
+    try:
+        if hasattr(dm, "download_document_pdf"):
+            pdf_bytes = await dm.download_document_pdf(
+                str(doc_id or receipt_no or event_ref),
+                fallback_student={
+                    "receipt_no": receipt_no or event_ref,
+                    "ia_number": student_row["ia_number"],
+                    "student_name": student_row["student_name"],
+                    "parent_name": student_row["parent_name"],
+                    "agreed_fee": float(student_row.get("agreed_fee") or 0),
+                    "amount_paid": float(payment_amount),
+                    "balance_fee": float(balance_fee),
+                    "payment_date": datetime.now(timezone.utc).date().isoformat(),
+                },
+            )
+        else:
+            from services.mock_pdf import generate_mock_invoice_pdf
+
+            pdf_bytes = generate_mock_invoice_pdf(
+                invoice_number=str(receipt_no or event_ref),
+                ia_number=str(student_row["ia_number"]),
+                student_name=str(student_row["student_name"]),
+                parent_name=str(student_row["parent_name"]),
+                agreed_fee=float(student_row.get("agreed_fee") or 0),
+                amount_paid=float(payment_amount),
+                balance_fee=float(balance_fee),
+                payment_date=datetime.now(timezone.utc).date().isoformat(),
+            )
+    except Exception as pdf_exc:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO automation_logs (workflow_name, ia_number, status, error_message)
+                    VALUES ('whatsapp_pdf_download', %s, 'error', %s)
+                    """,
+                    (student_row["ia_number"], str(pdf_exc)[:300]),
+                )
+        return "failed_pdf_download"
+
+    ack_ref = receipt_no or event_ref
+    wa_resp = await wa.send_template_message(
+        to_phone=student_row["parent_phone"],
+        template_name="payment_acknowledgement",
+        body_params=[
+            student_row["parent_name"],
+            ack_ref,
+            student_row["student_name"],
+            student_row["ia_number"],
+            f"{float(payment_amount):,.2f}",
+            f"{float(balance_fee):,.2f}",
+            next_due_date or "Fully Paid",
+        ],
+        consent_granted=effective_consent,
+        document_bytes=pdf_bytes,
+        document_filename=f"{ack_ref}.pdf",
+        document_id=str(doc_id) if doc_id else None,
+        ia_number=student_row["ia_number"],
+        idempotency_key=f"wa-ack:{student_row['ia_number']}:{event_ref}",
+    )
+    return str(wa_resp.get("status") or "skipped")
+
+
+async def _complete_post_receipt_onboarding_with_pdf(
     *,
     student_row: dict[str, Any],
     subjects: list[str] | Any,
@@ -1100,12 +1215,18 @@ async def _complete_post_receipt_onboarding(
     year_to: str | None,
     batch: str | None,
     is_first_payment: bool,
+    doc_id: str | None = None,
+    receipt_no: str | None = None,
+    event_ref: str | None = None,
+    payment_amount: float = 0.0,
+    balance_fee: float = 0.0,
+    next_due_date: str | None = None,
+    documind_client: DocuMindClient | None = None,
     contacts_client: GoogleContactsClient | None = None,
     whatsapp_client: WhatsAppClient | None = None,
-) -> tuple[str, str]:
-    # Strict Historical Record Protection: never create Google Contacts or send WhatsApp group invites for historical students.
+) -> tuple[str, str, str]:
     if is_historical_student(student_row.get("ia_number")):
-        return "Not Applicable (Historical)", "skipped_historical_student"
+        return "Not Applicable (Historical)", "skipped_historical_student", "skipped_historical_student"
 
     settings = get_settings()
     gc = contacts_client or GoogleContactsClient()
@@ -1122,23 +1243,23 @@ async def _complete_post_receipt_onboarding(
         academic_year_to=year_to,
         batch=batch,
     )
-    already_saved_contact = False
-    if not is_first_payment:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT sync_status FROM google_contacts_sync
-                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
-                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
-                      AND sync_status ILIKE 'Saved%%'
-                    LIMIT 1
-                    """,
-                    (student_row["parent_phone"],),
-                )
-                already_saved_contact = cur.fetchone() is not None
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT sync_status FROM google_contacts_sync
+                WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                  AND sync_status ILIKE 'Saved%%'
+                LIMIT 1
+                """,
+                (student_row["parent_phone"],),
+            )
+            already_saved_contact = cur.fetchone() is not None
 
-    if already_saved_contact:
+    if not is_first_payment:
+        contact_status = "Skipped (Already Synced)" if already_saved_contact else "Skipped (Subsequent Payment)"
+    elif already_saved_contact:
         contact_status = "Skipped (Already Synced)"
     elif (not settings.geniecampus_payment_test_only) and (not settings.google_contacts_production_enabled) and (contacts_client is None):
         contact_status = "Held (Stage 3 Approval Pending)"
@@ -1172,6 +1293,20 @@ async def _complete_post_receipt_onboarding(
                         (student_row["ia_number"], str(c_exc)[:300]),
                     )
 
+    wa_pdf_status = "skipped_no_document"
+    if event_ref and (doc_id or receipt_no):
+        wa_pdf_status = await _deliver_whatsapp_payment_acknowledgement(
+            student_row=student_row,
+            doc_id=doc_id,
+            receipt_no=receipt_no,
+            event_ref=event_ref,
+            payment_amount=payment_amount,
+            balance_fee=balance_fee,
+            next_due_date=next_due_date,
+            documind_client=documind_client,
+            whatsapp_client=wa,
+        )
+
     wa_status = "skipped_subsequent_payment"
     if is_first_payment:
         contact_ok = not contact_status.startswith(("Failed", "Held", "Not Applicable"))
@@ -1195,17 +1330,6 @@ async def _complete_post_receipt_onboarding(
                         (student_row["ia_number"], group_key),
                     )
                     already_invited = cur.fetchone() is not None
-                    cur.execute(
-                        """
-                        SELECT consent_granted, opt_out
-                        FROM whatsapp_consent_records
-                        WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
-                            = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
-                        LIMIT 1
-                        """,
-                        (student_row["parent_phone"],),
-                    )
-                    consent_rec = cur.fetchone()
                     grp_row = find_matching_group(
                         cur,
                         board=board,
@@ -1213,12 +1337,10 @@ async def _complete_post_receipt_onboarding(
                         subjects=subjects,
                         batch=resolved_batch,
                     )
-            if consent_rec and consent_rec.get("opt_out"):
-                effective_consent = False
-            elif consent_rec is not None:
-                effective_consent = bool(consent_rec.get("consent_granted")) or bool(student_row.get("whatsapp_consent"))
-            else:
-                effective_consent = bool(student_row.get("whatsapp_consent"))
+            effective_consent = _resolve_effective_whatsapp_consent(
+                student_row["parent_phone"],
+                student_row.get("whatsapp_consent"),
+            )
 
             if already_invited:
                 wa_status = "skipped_already_invited"
@@ -1240,7 +1362,7 @@ async def _complete_post_receipt_onboarding(
                     idempotency_key=f"wa-grp:{student_row['ia_number']}:{group_key}",
                 )
                 wa_status = str(wa_resp.get("status") or "skipped")
-                if wa_status in ("sent", "mock_sent"):
+                if wa_status in ("sent", "mock_sent", "api_accepted"):
                     with get_db_conn() as conn:
                         with conn.cursor() as cur:
                             cur.execute(
@@ -1251,6 +1373,30 @@ async def _complete_post_receipt_onboarding(
                                 """,
                                 (student_row["ia_number"], group_key, wa_status, wa_resp.get("message_id")),
                             )
+    return contact_status, wa_pdf_status, wa_status
+
+
+async def _complete_post_receipt_onboarding(
+    *,
+    student_row: dict[str, Any],
+    subjects: list[str] | Any,
+    year_from: str | None,
+    year_to: str | None,
+    batch: str | None,
+    is_first_payment: bool,
+    contacts_client: GoogleContactsClient | None = None,
+    whatsapp_client: WhatsAppClient | None = None,
+) -> tuple[str, str]:
+    contact_status, _wa_pdf, wa_status = await _complete_post_receipt_onboarding_with_pdf(
+        student_row=student_row,
+        subjects=subjects,
+        year_from=year_from,
+        year_to=year_to,
+        batch=batch,
+        is_first_payment=is_first_payment,
+        contacts_client=contacts_client,
+        whatsapp_client=whatsapp_client,
+    )
     return contact_status, wa_status
 
 

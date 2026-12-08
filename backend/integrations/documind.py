@@ -205,7 +205,26 @@ class DocuMindClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def download_document_pdf(self, document_id: str) -> bytes:
+    async def download_document_pdf(
+        self,
+        document_id: str,
+        *,
+        fallback_student: dict | None = None,
+    ) -> bytes:
+        if self.settings.documind_mode == "mock" or str(document_id or "").startswith("mock-"):
+            from services.mock_pdf import generate_mock_invoice_pdf
+
+            stu = fallback_student or {}
+            return generate_mock_invoice_pdf(
+                invoice_number=str(stu.get("receipt_no") or document_id or "MOCK-ACK"),
+                ia_number=str(stu.get("ia_number") or "IA-MOCK"),
+                student_name=str(stu.get("student_name") or "Student"),
+                parent_name=str(stu.get("parent_name") or "Parent"),
+                agreed_fee=float(stu.get("agreed_fee") or 0),
+                amount_paid=float(stu.get("amount_paid") or 0),
+                balance_fee=float(stu.get("balance_fee") or 0),
+                payment_date=str(stu.get("payment_date") or "Today"),
+            )
         resp = await self._request_with_retry(
             "GET",
             f"/api/v1/integrations/academy/documents/{document_id}/pdf",

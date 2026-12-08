@@ -35,6 +35,15 @@
       "variables": ["parent_name", "class_board", "student_name", "ia_number", "group_invite_link"]
     },
     {
+      "name": "payment_acknowledgement",
+      "category": "UTILITY",
+      "language": "en",
+      "header_type": "DOCUMENT",
+      "approval_status": "pending_meta_submission",
+      "body": "Dear {{1}}, payment acknowledgement {{2}} for {{3}} ({{4}}) is attached. Payment Recorded: INR {{5}} | Pending Balance: INR {{6}} | Next Due: {{7}}.",
+      "variables": ["parent_name", "acknowledgement_no", "student_name", "ia_number", "payment_amount", "pending_balance", "next_due_date"]
+    },
+    {
       "name": "installment_receipt",
       "category": "UTILITY",
       "language": "en",
