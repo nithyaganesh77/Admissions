@@ -8,7 +8,61 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from api.config import get_settings
 from integrations.google_contacts import _derive_subject_code, _short_year
+
+_YEAR_RANGE_RE = re.compile(r"^(?:20)?(\d{2})\s*[-/]\s*(?:20)?(\d{2})$")
+
+_BOARD_ALIAS_GROUPS: dict[str, tuple[str, list[str]]] = {
+    "cbse": ("CBSE", ["cbse"]),
+    "icse": ("ICSE", ["icse"]),
+    "isc": ("ISC", ["isc"]),
+    "tn_state": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+    "state board": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+    "stateboard": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+    "state_board": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+    "tn state": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+    "tamil nadu state board": (
+        "TN_State",
+        ["tn_state", "state board", "stateboard", "state_board", "tn state", "tamil nadu state board"],
+    ),
+}
+
+
+def normalize_board_name(board: str | None) -> str:
+    """Normalize GenieCampus board variants (e.g. 'State Board', 'Stateboard') into canonical labels."""
+    clean = " ".join(str(board or "").strip().split())
+    if not clean:
+        return ""
+    entry = _BOARD_ALIAS_GROUPS.get(clean.lower())
+    return entry[0] if entry else clean
+
+
+def board_candidates(board: str | None) -> list[str]:
+    """Return lowercase board aliases so group_directory lookups match GenieCampus board variants."""
+    clean = " ".join(str(board or "").strip().split())
+    if not clean:
+        return []
+    low = clean.lower()
+    entry = _BOARD_ALIAS_GROUPS.get(low)
+    if entry:
+        return list(entry[1])
+    return [low]
 
 
 def subject_candidates(subjects: str | list[str] | tuple[str, ...] | None) -> tuple[str, list[str]]:
@@ -40,26 +94,30 @@ def resolve_batch_label(
     academic_year_to: str | None = None,
     academic_year: str | None = None,
 ) -> str:
-    """Normalize batch / academic year into short form like '26-27' when possible."""
-    raw_batch = str(batch or "").strip()
-    if raw_batch:
-        m = re.match(r"^(?:20)?(\d{2})\s*[-/]\s*(?:20)?(\d{2})$", raw_batch)
-        if m:
-            return f"{m.group(1)}-{m.group(2)}"
-        return raw_batch
-
+    """
+    Normalize academic year / batch into short form like '26-27'.
+    Always prefers explicit academic_year_from/to, accepts year-range strings in
+    batch/academic_year, ignores non-year labels such as 'Regular Batch', and falls
+    back to Settings.default_academic_batch.
+    """
     y1 = _short_year(academic_year_from)
     y2 = _short_year(academic_year_to)
     if y1 and y2:
         return f"{y1}-{y2}"
 
-    raw_ay = str(academic_year or "").strip()
-    if raw_ay:
-        m = re.match(r"^(?:20)?(\d{2})\s*[-/]\s*(?:20)?(\d{2})$", raw_ay)
+    for candidate in (academic_year, batch):
+        raw = str(candidate or "").strip()
+        if not raw:
+            continue
+        m = _YEAR_RANGE_RE.match(raw)
         if m:
             return f"{m.group(1)}-{m.group(2)}"
-        return raw_ay
-    return ""
+
+    default_batch = str(get_settings().default_academic_batch or "26-27").strip()
+    m_def = _YEAR_RANGE_RE.match(default_batch)
+    if m_def:
+        return f"{m_def.group(1)}-{m_def.group(2)}"
+    return default_batch
 
 
 def find_matching_group(
@@ -75,6 +133,7 @@ def find_matching_group(
 ) -> dict[str, Any] | None:
     """Find the best active group_directory row for (board, class_grade, subject, batch)."""
     _, candidates = subject_candidates(subjects)
+    b_candidates = board_candidates(board) or [board.strip().lower()]
     resolved_batch = resolve_batch_label(
         batch=batch,
         academic_year_from=academic_year_from,
@@ -85,7 +144,7 @@ def find_matching_group(
         """
         SELECT id, board, class_grade, subject, batch, group_name, whatsapp_group_jid, group_invite_link, is_active
         FROM group_directory
-        WHERE LOWER(board) = LOWER(%s)
+        WHERE LOWER(board) = ANY(%s)
           AND LOWER(class_grade) = LOWER(%s)
           AND is_active = TRUE
           AND (LOWER(COALESCE(subject, 'All')) = ANY(%s) OR LOWER(COALESCE(subject, 'All')) = 'all')
@@ -97,7 +156,7 @@ def find_matching_group(
         LIMIT 1
         """,
         (
-            board.strip(),
+            b_candidates,
             class_grade.strip(),
             candidates,
             resolved_batch,

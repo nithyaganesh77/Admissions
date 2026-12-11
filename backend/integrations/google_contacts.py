@@ -111,13 +111,18 @@ def format_google_contact_name(
         resolved_batch = f"{y_from}-{y_to}"
     elif batch:
         b_clean = sanitize_text(batch)
-        # Normalize 2026-2027 -> 26-27 if 4-digit years are in batch
-        if "-" in b_clean:
-            parts = [p.strip() for p in b_clean.split("-", 1)]
-            p1, p2 = _short_year(parts[0]), _short_year(parts[1])
-            resolved_batch = f"{p1}-{p2}" if (p1 and p2) else b_clean
-        else:
-            resolved_batch = b_clean
+        # Only accept year-range batch labels (e.g. '26-27' or '2026-2027'); ignore descriptive labels like 'Regular Batch'
+        m_yr = re.match(r"^(?:20)?(\d{2})\s*[-/]\s*(?:20)?(\d{2})$", b_clean)
+        if m_yr:
+            resolved_batch = f"{m_yr.group(1)}-{m_yr.group(2)}"
+    if not resolved_batch:
+        default_b = sanitize_text(get_settings().default_academic_batch or "")
+        m_def = re.match(r"^(?:20)?(\d{2})\s*[-/]\s*(?:20)?(\d{2})$", default_b)
+        resolved_batch = f"{m_def.group(1)}-{m_def.group(2)}" if m_def else default_b
+
+    # Normalize Stateboard/State Board cleanly for readable contact display names
+    if resolved_board.lower() in {"stateboard", "state_board", "tn_state", "tn state", "tamil nadu state board"}:
+        resolved_board = "State Board"
 
     parts = [p for p in (clean_student, resolved_board, class_with_subject, resolved_batch) if p]
     return " ".join(parts)

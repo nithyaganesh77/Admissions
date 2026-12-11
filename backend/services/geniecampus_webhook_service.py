@@ -294,25 +294,6 @@ async def process_geniecampus_webhook_event(
 
             from services.payment_first_sync_service import is_historical_student
             if is_historical_student(ia_number):
-                if existing_student:
-                    new_paid_hist = float(existing_student["paid_amount"] or 0) + paid_amt
-                    new_bal_hist = max(total_fee - new_paid_hist, 0.0)
-                    pstat_hist = "Paid" if new_bal_hist <= 0 else "Partial"
-                    with get_db_conn() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                """
-                                UPDATE students
-                                SET agreed_fee = %s,
-                                    paid_amount = %s,
-                                    payment_status = %s,
-                                    next_due_date = %s,
-                                    is_historical = TRUE,
-                                    updated_at = NOW()
-                                WHERE ia_number = %s
-                                """,
-                                (total_fee, new_paid_hist, pstat_hist, data.get("next_payment_due_date"), ia_number),
-                            )
                 return {
                     "status": "blocked_historical_student",
                     "ia_number": ia_number,

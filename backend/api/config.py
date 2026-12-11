@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     geniecampus_payment_test_only: bool = True
     geniecampus_payment_allowed_roll_nos: str = ""
     geniecampus_payment_allowed_payment_ids: str = ""
+    default_academic_batch: str = "26-27"
 
     documind_mode: str = "remote_test"
     documind_api_base_url: str = "https://automation-website-pyp9.onrender.com"
@@ -95,6 +96,14 @@ class Settings(BaseSettings):
     whatsapp_test_recipients: str = ""
     whatsapp_send_enabled: bool = False
     whatsapp_mock_url: str = "http://localhost:8000/mock/whatsapp"
+
+    # WATI API v3 & Sandbox Integration (preserved separately from Meta Cloud API)
+    wati_mode: str = "sandbox"
+    wati_base_url: str = ""
+    wati_api_key: str = ""
+    wati_webhook_secret: str = ""
+    wati_sandbox_test_number: str = ""
+    wati_sandbox_channel: str = ""
 
     enable_unofficial_wa: bool = False
     unofficial_wa_base_url: str = "http://localhost:8080"

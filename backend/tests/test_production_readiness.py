@@ -1,4 +1,7 @@
 import concurrent.futures
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import date, timedelta
 
@@ -111,8 +114,20 @@ def test_concurrent_payment_idempotency():
         "demo_run_id": "pytest-concurrent",
     }
 
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(
+        SETTINGS.webhook_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    signed_headers = {
+        **HEADERS,
+        "Content-Type": "application/json",
+        "X-Webhook-Signature": sig,
+    }
+
     def _call(_):
-        return client.post("/api/v1/admissions/confirm", headers=HEADERS, json=payload)
+        return client.post("/api/v1/admissions/confirm", content=raw_body, headers=signed_headers)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(_call, range(4)))
@@ -137,25 +152,64 @@ def test_concurrent_payment_idempotency():
 
 
 def test_receipt_failure_recovery_and_dashboard_filters():
-    # Verify search, filters, pagination, and IA100/IA1009 preservation
+    # Verify search, filters, pagination for post-cutover students AND exclusion of historical IA100
     hdr = _admin_hdr()
-    r1 = client.get("/api/v1/students?q=IA100&board=ICSE", headers=hdr)
-    assert r1.status_code == 200
-    items = r1.json()["items"]
-    assert any(i["ia_number"] == "IA100" and i["paid_amount"] == 10.0 for i in items)
+    new_roll = f"IA-NEWFILT-{uuid.uuid4().hex[:6].upper()}"
+    new_phone = f"+9197{str(uuid.uuid4().int)[:8]}"
+    tx_ref = f"FEE-ACK-77777-0-TO-12000"
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO students (
+                    ia_number, student_name, parent_name, class_grade, board,
+                    parent_phone, gross_fee, discount_amount, agreed_fee, paid_amount,
+                    total_terms, admission_status, payment_status, onboarding_status,
+                    documind_receipt_no, is_historical
+                )
+                VALUES (%s, 'Filter New Student', 'Filter Parent', '11', 'ICSE',
+                        %s, 30000, 0, 30000, 12000, 3, 'Converted', 'Partial', 'Completed',
+                        'MOCK-ACK-FILT', FALSE)
+                RETURNING id
+                """,
+                (new_roll, new_phone),
+            )
+            stu_id = cur.fetchone()["id"]
+            cur.execute(
+                """
+                INSERT INTO payments (student_id, ia_number, installment_no, amount, payment_method, transaction_ref, verified, documind_receipt_no)
+                VALUES (%s, %s, 1, 12000, 'Cumulative Fee Sync', %s, TRUE, 'MOCK-ACK-FILT')
+                """,
+                (stu_id, new_roll, tx_ref),
+            )
+    try:
+        # Historical IA100 must be excluded from production /students and /payments
+        r_hist = client.get("/api/v1/students?q=IA100&board=ICSE", headers=hdr)
+        assert r_hist.status_code == 200
+        assert not any(i["ia_number"] == "IA100" for i in r_hist.json()["items"])
 
-    r2 = client.get("/api/v1/payments?q=IA100", headers=hdr)
-    assert r2.status_code == 200
-    assert any(
-        p["ia_number"] == "IA100"
-        and p["transaction_ref"] == "FEE-ACK-192-0-TO-10"
-        and "Acknowledgement" in p["verification_type"]
-        for p in r2.json()["items"]
-    )
+        # Genuinely new post-cutover student IS returned with filters & acknowledgement label
+        r1 = client.get(f"/api/v1/students?q={new_roll}&board=ICSE", headers=hdr)
+        assert r1.status_code == 200
+        assert any(i["ia_number"] == new_roll and i["paid_amount"] == 12000.0 for i in r1.json()["items"])
 
-    r3 = client.get("/api/v1/receipts", headers=hdr)
-    assert r3.status_code == 200
-    assert "documind_mock_mode" in r3.json() and "documind_mode" in r3.json()
+        r2 = client.get(f"/api/v1/payments?q={new_roll}", headers=hdr)
+        assert r2.status_code == 200
+        assert any(
+            p["ia_number"] == new_roll
+            and p["transaction_ref"] == tx_ref
+            and "Acknowledgement" in p["verification_type"]
+            for p in r2.json()["items"]
+        )
+
+        r3 = client.get("/api/v1/receipts", headers=hdr)
+        assert r3.status_code == 200
+        assert "documind_mock_mode" in r3.json() and "documind_mode" in r3.json()
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM payments WHERE ia_number = %s", (new_roll,))
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (new_roll,))
 
 
 def test_whatsapp_consent_and_group_directory_rules():
@@ -284,13 +338,38 @@ def test_google_contact_status_in_dashboard_and_auto_retry():
     import asyncio
     from services.payment_first_sync_service import retry_failed_google_contacts
 
-    # Dashboard student profile and list must include Google Contact status
+    # Dashboard student profile must include Google Contact status for an eligible post-cutover student
     hdr = _admin_hdr()
-    r = client.get("/api/v1/students/IA1009", headers=hdr)
-    assert r.status_code == 200
-    cs = r.json()["contact_sync"]
-    assert cs["contact_display_name"] == "NG Stateboard 12B 26-27"
-    assert cs["sync_status"] == "Saved to Google Contacts"
+    prof_roll = f"IA-PROF-{uuid.uuid4().hex[:6].upper()}"
+    prof_phone = f"+9198{str(uuid.uuid4().int)[:8]}"
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO students (ia_number, student_name, parent_name, parent_phone, class_grade, board, gross_fee, agreed_fee, paid_amount, documind_receipt_no, is_historical, demo_run_id)
+                VALUES (%s, 'NG', 'Parent', %s, '12', 'State Board', 10000, 10000, 100, 'MOCK-ACK-PROF', FALSE, NULL)
+                """,
+                (prof_roll, prof_phone),
+            )
+            cur.execute(
+                """
+                INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                VALUES (%s, 'NG State Board 12B 26-27', 'people/prof-123', 'Saved to Google Contacts', NOW())
+                ON CONFLICT (phone) DO UPDATE SET contact_name = EXCLUDED.contact_name, sync_status = EXCLUDED.sync_status, synced_at = NOW()
+                """,
+                (prof_phone,),
+            )
+    try:
+        r = client.get(f"/api/v1/students/{prof_roll}", headers=hdr)
+        assert r.status_code == 200
+        cs = r.json()["contact_sync"]
+        assert cs["contact_display_name"] == "NG State Board 12B 26-27"
+        assert cs["sync_status"] == "Saved to Google Contacts"
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (prof_phone,))
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (prof_roll,))
 
     # Simulate a failed Google Contact row for a mock test client and verify retry runs
     class _FakeGC:
@@ -404,6 +483,8 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
             return {"status": "disabled", "mock": True}
 
     settings = get_settings()
+    monkeypatch.setattr(settings, "documind_mode", "remote_test")
+    monkeypatch.setattr(settings, "documind_academy_mock_mode", True)
     monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
     monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", test_roll)
 

@@ -645,45 +645,64 @@ async def write_automation_log(body: LogEventIn):
 
 @router.get("/dashboard/overview", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
 async def dashboard_overview(period: str = "monthly"):
+    # Production dashboard strictly excludes historical, demo, and synthetic test records
+    # (retaining existing DB rows untouched for historical exclusion & audit).
     real_filter = (
-        "demo_run_id IS NULL "
-        "AND ia_number NOT LIKE 'IA-TEST%' "
-        "AND ia_number NOT LIKE 'IA-DUMMY%' "
-        "AND ia_number NOT LIKE 'IA64278%' "
-        "AND ia_number NOT LIKE 'IA74278%'"
+        "s.demo_run_id IS NULL "
+        "AND COALESCE(s.is_historical, FALSE) = FALSE "
+        "AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number) "
+        "AND s.ia_number NOT LIKE 'IA-TEST%' "
+        "AND s.ia_number NOT LIKE 'IA-DUMMY%' "
+        "AND s.ia_number NOT LIKE 'IA-DMVERIFY%' "
+        "AND s.ia_number NOT LIKE 'IA-SIM%' "
+        "AND s.ia_number NOT LIKE 'IA-PR-%' "
+        "AND s.ia_number NOT LIKE 'PYTEST%' "
+        "AND s.ia_number NOT LIKE 'IA-HIST%' "
+        "AND s.ia_number NOT LIKE 'IA-PDFTEST%' "
+        "AND s.ia_number NOT LIKE 'IA64278%' "
+        "AND s.ia_number NOT LIKE 'IA74278%'"
     )
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 f"""
                 SELECT COUNT(*) AS total_students,
-                       COALESCE(SUM(agreed_fee), 0) AS total_agreed_fees,
-                       COALESCE(SUM(paid_amount), 0) AS total_collected,
-                       COALESCE(SUM(balance_fee), 0) AS total_outstanding,
-                       COUNT(*) FILTER (WHERE paid_amount >= agreed_fee AND agreed_fee > 0) AS paid_students,
-                       COUNT(*) FILTER (WHERE paid_amount > 0 AND paid_amount < agreed_fee) AS partially_paid_students,
-                       COUNT(*) FILTER (WHERE paid_amount <= 0) AS unpaid_students,
-                       COUNT(*) FILTER (WHERE balance_fee > 0 AND next_due_date >= CURRENT_DATE AND next_due_date <= CURRENT_DATE + INTERVAL '30 days') AS upcoming_due,
-                       COUNT(*) FILTER (WHERE balance_fee > 0 AND next_due_date < CURRENT_DATE) AS overdue,
-                       COUNT(*) FILTER (WHERE paid_amount > 0 AND documind_receipt_no IS NULL) AS pending_receipt_students,
-                       COUNT(*) FILTER (WHERE onboarding_status != 'Completed') AS onboarding_attention,
-                       COUNT(*) FILTER (WHERE balance_fee > 0) AS pending_payments_count
-                FROM students
+                       COALESCE(SUM(s.agreed_fee), 0) AS total_agreed_fees,
+                       COALESCE(SUM(s.paid_amount), 0) AS total_collected,
+                       COALESCE(SUM(s.balance_fee), 0) AS total_outstanding,
+                       COUNT(*) FILTER (WHERE s.paid_amount >= s.agreed_fee AND s.agreed_fee > 0) AS paid_students,
+                       COUNT(*) FILTER (WHERE s.paid_amount > 0 AND s.paid_amount < s.agreed_fee) AS partially_paid_students,
+                       COUNT(*) FILTER (WHERE s.paid_amount <= 0) AS unpaid_students,
+                       COUNT(*) FILTER (WHERE s.balance_fee > 0 AND s.next_due_date >= CURRENT_DATE AND s.next_due_date <= CURRENT_DATE + INTERVAL '30 days') AS upcoming_due,
+                       COUNT(*) FILTER (WHERE s.balance_fee > 0 AND s.next_due_date < CURRENT_DATE) AS overdue,
+                       COUNT(*) FILTER (WHERE s.paid_amount > 0 AND s.documind_receipt_no IS NULL) AS pending_receipt_students,
+                       COUNT(*) FILTER (WHERE s.onboarding_status != 'Completed') AS onboarding_attention,
+                       COUNT(*) FILTER (WHERE s.balance_fee > 0) AS pending_payments_count
+                FROM students s
                 WHERE {real_filter}
                 """
             )
             stu = cur.fetchone()
             cur.execute(
-                f"SELECT COUNT(*) AS test_count FROM students WHERE NOT ({real_filter})"
+                f"SELECT COUNT(*) AS test_count FROM students s WHERE NOT ({real_filter})"
             )
             test_count = cur.fetchone()["test_count"]
-            cur.execute("SELECT COUNT(*) AS failed FROM automation_logs WHERE status = 'error' AND demo_run_id IS NULL")
+            cur.execute(
+                """
+                SELECT COUNT(*) AS failed
+                FROM automation_logs al
+                WHERE al.status = 'error'
+                  AND al.demo_run_id IS NULL
+                  AND (al.ia_number IS NULL OR NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = al.ia_number))
+                """
+            )
             logs = cur.fetchone()
             cur.execute(
                 """
-                SELECT COUNT(*) FILTER (WHERE receipt_verification_status ILIKE '%%pending verification%%') AS pending_verification,
-                       COUNT(*) FILTER (WHERE receipt_verification_status ILIKE '%%decreased%%') AS decreased_fee
-                FROM payment_first_fee_seen
+                SELECT COUNT(*) FILTER (WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%') AS pending_verification,
+                       COUNT(*) FILTER (WHERE pffs.receipt_verification_status ILIKE '%%decreased%%') AS decreased_fee
+                FROM payment_first_fee_seen pffs
+                WHERE NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 """
             )
             pffs_counts = cur.fetchone()
@@ -715,11 +734,11 @@ async def dashboard_overview(period: str = "monthly"):
             students = cur.fetchall()
             cur.execute(
                 f"""
-                SELECT ia_number, student_name, class_grade, board, agreed_fee, paid_amount, balance_fee, next_due_date,
-                       CASE WHEN next_due_date < CURRENT_DATE THEN 'Overdue' ELSE 'Upcoming' END AS due_status
-                FROM students
-                WHERE {real_filter} AND balance_fee > 0
-                ORDER BY next_due_date ASC NULLS LAST
+                SELECT s.ia_number, s.student_name, s.class_grade, s.board, s.agreed_fee, s.paid_amount, s.balance_fee, s.next_due_date,
+                       CASE WHEN s.next_due_date < CURRENT_DATE THEN 'Overdue' ELSE 'Upcoming' END AS due_status
+                FROM students s
+                WHERE {real_filter} AND s.balance_fee > 0
+                ORDER BY s.next_due_date ASC NULLS LAST
                 LIMIT 25
                 """
             )
@@ -732,36 +751,34 @@ async def dashboard_overview(period: str = "monthly"):
                        pffs.receipt_verification_status AS last_verified_status, pffs.updated_at
                 FROM payment_first_fee_seen pffs
                 LEFT JOIN students s ON s.ia_number = pffs.roll_no
-                WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%'
-                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                WHERE (pffs.receipt_verification_status ILIKE '%%pending verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%')
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
                 LIMIT 50
                 """
             )
             pending_verifications = cur.fetchall()
             cur.execute(
-                """
+                f"""
                 SELECT p.ia_number, s.student_name, p.transaction_ref, p.installment_no,
                        p.amount, p.payment_method, p.documind_document_id, p.documind_receipt_no,
                        p.receipt_pdf_url, p.payment_date
                 FROM payments p
-                LEFT JOIN students s ON s.ia_number = p.ia_number
+                JOIN students s ON s.ia_number = p.ia_number
                 WHERE p.demo_run_id IS NULL
-                  AND p.ia_number NOT LIKE 'IA-TEST%'
-                  AND p.ia_number NOT LIKE 'IA-DUMMY%'
-                  AND p.ia_number NOT LIKE 'IA64278%'
-                  AND p.ia_number NOT LIKE 'IA74278%'
+                  AND {real_filter}
                 ORDER BY p.payment_date DESC
                 LIMIT 50
                 """
             )
             payments = [{**p, "amount": float(p["amount"])} for p in cur.fetchall()]
             cur.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS pending_bq
                 FROM billing_queue bq
                 JOIN students s ON s.id = bq.student_id
-                WHERE bq.status = 'Pending' AND s.demo_run_id IS NULL
+                WHERE bq.status = 'Pending' AND {real_filter}
                 """
             )
             bq_count = cur.fetchone()["pending_bq"]
@@ -770,12 +787,12 @@ async def dashboard_overview(period: str = "monthly"):
             if period == "yearly":
                 cur.execute(
                     f"""
-                    SELECT TO_CHAR(admission_date, 'YYYY') AS month,
+                    SELECT TO_CHAR(s.admission_date, 'YYYY') AS month,
                            COUNT(*) AS admissions,
-                           COALESCE(SUM(paid_amount), 0)::float AS collected
-                    FROM students
+                           COALESCE(SUM(s.paid_amount), 0)::float AS collected
+                    FROM students s
                     WHERE {real_filter}
-                    GROUP BY TO_CHAR(admission_date, 'YYYY')
+                    GROUP BY TO_CHAR(s.admission_date, 'YYYY')
                     ORDER BY 1 ASC
                     LIMIT 10
                     """
@@ -783,13 +800,13 @@ async def dashboard_overview(period: str = "monthly"):
             else:
                 cur.execute(
                     f"""
-                    SELECT TO_CHAR(admission_date, 'Mon YYYY') AS month,
+                    SELECT TO_CHAR(s.admission_date, 'Mon YYYY') AS month,
                            COUNT(*) AS admissions,
-                           COALESCE(SUM(paid_amount), 0)::float AS collected
-                    FROM students
+                           COALESCE(SUM(s.paid_amount), 0)::float AS collected
+                    FROM students s
                     WHERE {real_filter}
-                    GROUP BY TO_CHAR(admission_date, 'Mon YYYY'), DATE_TRUNC('month', admission_date)
-                    ORDER BY DATE_TRUNC('month', admission_date) ASC
+                    GROUP BY TO_CHAR(s.admission_date, 'Mon YYYY'), DATE_TRUNC('month', s.admission_date)
+                    ORDER BY DATE_TRUNC('month', s.admission_date) ASC
                     LIMIT 12
                     """
                 )
@@ -1096,6 +1113,76 @@ async def send_whatsapp_test_message(body: WhatsAppSendTestIn, user: dict = Depe
         idempotency_key=f"admin-test:{body.template_name}:{int(datetime.now(timezone.utc).timestamp())}",
     )
     _write_audit(user["username"], user["role"], "whatsapp_send_test", body.template_name, details={"status": res.get("status")})
+    return res
+
+
+@router.post("/webhooks/wati")
+async def receive_wati_webhook(request: Request):
+    """
+    Receive WATI API v3 / v2 webhook events (incoming messages, delivery, read, and failure statuses).
+    Kept completely separate from Meta WhatsApp Cloud API `/webhooks/whatsapp`.
+    """
+    from api.security import verify_wati_webhook_request
+    from services.wati_webhook_service import (
+        ConflictingWatiEventError,
+        process_wati_webhook_event,
+        record_rejected_wati_webhook,
+    )
+
+    client_ip = request.client.host if request.client else "unknown"
+    check_webhook_rate_limit(f"wati_webhook:{client_ip}")
+
+    raw_bytes = await request.body()
+    ok, auth_method, reason = verify_wati_webhook_request(request, raw_bytes)
+    if not ok:
+        record_rejected_wati_webhook(raw_bytes, auth_method, reason)
+        raise HTTPException(status_code=401, detail=reason)
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    try:
+        return await process_wati_webhook_event(
+            payload,
+            raw_bytes=raw_bytes,
+            auth_method=auth_method,
+        )
+    except ConflictingWatiEventError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class WatiSandboxTestIn(BaseModel):
+    to_phone: str
+    text: str = "Intellekt Academy WATI Sandbox verification message"
+    confirm_send: bool = False
+
+
+@router.post("/wati/sandbox-test", dependencies=[Depends(require_role("admin"))])
+async def send_wati_sandbox_test(body: WatiSandboxTestIn, user: dict = Depends(require_role("admin"))):
+    """Admin-only controlled WATI v3 Sandbox send gated by WHATSAPP_SEND_ENABLED and authorized test allowlist."""
+    if not body.confirm_send:
+        raise HTTPException(status_code=400, detail="Explicit administrator confirmation (confirm_send=true) is required.")
+    from integrations.wati import WatiClient
+    from services.payment_first_sync_service import is_historical_phone
+
+    if is_historical_phone(body.to_phone):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: phone belongs to a historical student.",
+        )
+
+    wati = WatiClient()
+    res = await wati.send_sandbox_text_message(
+        to_phone=body.to_phone,
+        text=body.text,
+        consent_granted=True,
+        idempotency_key=f"wati-admin-test:{int(datetime.now(timezone.utc).timestamp())}",
+    )
+    _write_audit(user["username"], user["role"], "wati_sandbox_test", "sandbox_session_text", details={"status": res.get("status")})
     return res
 
 

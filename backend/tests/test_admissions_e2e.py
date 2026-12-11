@@ -61,19 +61,62 @@ def test_disabled_prepayment_and_demo_endpoints_return_410():
 
 
 def test_dashboard_overview_excludes_synthetic_and_legacy_test_records():
-    resp = client.get("/api/v1/dashboard/overview", headers=_admin_headers())
-    assert resp.status_code == 200
-    data = resp.json()
-    m = data["metrics"]
-    assert m["total_students"] >= 2
-    assert m["total_agreed_fees"] >= 20000.0
-    assert m["total_collected"] >= 110.0
-    assert m["total_outstanding"] >= 19890.0
-    assert m["test_records_excluded"] >= 1
-    assert not any(
-        s["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
-        for s in data["students"]
-    )
+    # Create one genuinely new post-cutover student so we verify it IS displayed
+    # while historical (IA100/IA1009), demo, and synthetic records are ALL excluded.
+    new_roll = f"IA-POSTCUT-{uuid.uuid4().hex[:6].upper()}"
+    new_phone = f"+9198{str(uuid.uuid4().int)[:8]}"
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO students (
+                    ia_number, student_name, parent_name, class_grade, board,
+                    parent_phone, gross_fee, discount_amount, agreed_fee, paid_amount,
+                    total_terms, admission_status, payment_status, onboarding_status,
+                    is_historical
+                )
+                VALUES (%s, 'PostCutover Student', 'PostCutover Parent', '10', 'CBSE',
+                        %s, 30000, 0, 30000, 12000, 3, 'Converted', 'Partial', 'Completed', FALSE)
+                """,
+                (new_roll, new_phone),
+            )
+    try:
+        resp = client.get("/api/v1/dashboard/overview", headers=_admin_headers())
+        assert resp.status_code == 200
+        data = resp.json()
+        m = data["metrics"]
+        assert m["total_students"] >= 1
+        assert m["total_agreed_fees"] >= 30000.0
+        assert m["total_collected"] >= 12000.0
+        assert m["total_outstanding"] >= 18000.0
+        assert m["test_records_excluded"] >= 1
+        shown_rolls = {s["ia_number"] for s in data["students"]}
+        assert new_roll in shown_rolls
+        assert "IA100" not in shown_rolls
+        assert "IA1009" not in shown_rolls
+        assert not any(
+            s["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA-DMVERIFY", "IA-SIM", "IA-PR-", "PYTEST", "IA-HIST", "IA64278", "IA74278"))
+            for s in data["students"]
+        )
+
+        # Also verify /api/v1/students and /api/v1/invoices exclude historical & synthetic records
+        r_stu = client.get("/api/v1/students", headers=_admin_headers())
+        assert r_stu.status_code == 200
+        ui_rolls = {s["ia_number"] for s in r_stu.json()["items"]}
+        assert new_roll in ui_rolls
+        assert "IA100" not in ui_rolls
+        assert "IA1009" not in ui_rolls
+
+        r_inv = client.get("/api/v1/invoices", headers=_admin_headers())
+        assert r_inv.status_code == 200
+        inv_rolls = {i["ia_number"] for i in r_inv.json()["invoices"]}
+        assert new_roll in inv_rolls
+        assert "IA100" not in inv_rolls
+        assert "IA1009" not in inv_rolls
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (new_roll,))
 
 
 def test_receipt_deduplication_idempotency():
@@ -82,10 +125,8 @@ def test_receipt_deduplication_idempotency():
     due_date = (date.today() + timedelta(days=5)).isoformat()
     phone = f"98{str(uuid.uuid4().int)[:8]}"
 
-    adm = client.post(
-        "/api/v1/admissions/confirm",
-        headers=HEADERS,
-        json={
+    adm_raw = json.dumps(
+        {
             "admission_status": "Converted",
             "payment_verified": True,
             "student_name": "Pytest Dedup Student",
@@ -101,6 +142,20 @@ def test_receipt_deduplication_idempotency():
             "next_due_date": due_date,
             "transaction_ref": tx_ref,
             "demo_run_id": run_tag,
+        }
+    ).encode("utf-8")
+    adm_sig = "sha256=" + hmac.new(
+        SETTINGS.webhook_secret.encode("utf-8"),
+        adm_raw,
+        hashlib.sha256,
+    ).hexdigest()
+    adm = client.post(
+        "/api/v1/admissions/confirm",
+        content=adm_raw,
+        headers={
+            **HEADERS,
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": adm_sig,
         },
     )
     assert adm.status_code == 200

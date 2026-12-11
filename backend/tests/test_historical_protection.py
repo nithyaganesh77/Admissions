@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import date, timedelta
 
@@ -53,10 +56,8 @@ def test_historical_protection_cannot_be_bypassed_by_api_or_resume():
     )
     assert r2.status_code == 403
 
-    r3 = client.post(
-        "/api/v1/admissions/confirm",
-        headers=HEADERS,
-        json={
+    confirm_raw = json.dumps(
+        {
             "ia_number": "IA100",
             "admission_status": "Converted",
             "payment_verified": True,
@@ -68,6 +69,20 @@ def test_historical_protection_cannot_be_bypassed_by_api_or_resume():
             "agreed_fee": 10000,
             "paid_amount": 10,
             "transaction_ref": f"BYPASS-{uuid.uuid4().hex[:6]}",
+        }
+    ).encode("utf-8")
+    confirm_sig = "sha256=" + hmac.new(
+        SETTINGS.webhook_secret.encode("utf-8"),
+        confirm_raw,
+        hashlib.sha256,
+    ).hexdigest()
+    r3 = client.post(
+        "/api/v1/admissions/confirm",
+        content=confirm_raw,
+        headers={
+            **HEADERS,
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": confirm_sig,
         },
     )
     assert r3.status_code == 403
@@ -100,8 +115,22 @@ def test_historical_protection_cannot_be_bypassed_by_api_or_resume():
     )
     assert r5.status_code == 403
 
-    # Retry endpoints must also block historical student IA100
     admin_hdr = {"Authorization": f"Bearer {create_access_token('admin', 'admin')}"}
+    # Consent endpoint must also block historical student IA100
+    assert (
+        client.post(
+            "/api/v1/students/IA100/whatsapp-consent",
+            headers=admin_hdr,
+            json={"consent_granted": True, "consent_source": "test", "consent_date": "2026-12-11"},
+        ).status_code
+        == 403
+    )
+
+    # Unnecessary historical dashboard sync workflow must be removed
+    import services.payment_first_sync_service as pfs_mod
+    assert not hasattr(pfs_mod, "sync_historical_paid_students_to_dashboard")
+
+    # Retry endpoints must also block historical student IA100
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -200,15 +229,19 @@ def test_historical_unpaid_and_subsequent_payment_never_create_contact_or_wa(mon
         assert r0["new_payments"] == 0
         assert len(contact_calls) == 0 and len(wa_calls) == 0
 
-        # 2. Historical student later pays 5000 -> dashboard/balance updated ONLY, NEVER DocuMind, contact, or WA
+        # 2. Historical student later pays 5000 -> COMPLETELY IGNORED (not imported, not tracked, 0 DocuMind/Contacts/WA)
         state["fee_paid"] = 5000
         r1 = asyncio.run(sync_confirmed_payments(conn_factory=lambda: _FakeConn(), documind_client=_FakeDM(), contacts_client=_FakeGC(), whatsapp_client=_FakeWA()))
-        assert r1["new_payments"] == 1
-        assert r1["results"][0]["receipt_no"] is None
-        assert r1["results"][0]["balance_fee"] == 15000.0
-        assert r1["results"][0]["contact_sync_status"] == "Not Applicable (Historical)"
-        assert r1["results"][0]["whatsapp_invite_status"] == "skipped_historical_student"
+        assert r1["new_payments"] == 0
+        assert r1["skipped_historical"] == 1
+        assert len(r1["results"]) == 0
         assert len(dm_calls) == 0 and len(contact_calls) == 0 and len(wa_calls) == 0
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM students WHERE ia_number = %s", (hist_roll,))
+                assert cur.fetchone()["cnt"] == 0
+                cur.execute("SELECT COUNT(*) AS cnt FROM payment_first_fee_seen WHERE remote_fee_id = %s", (hist_fee_id,))
+                assert cur.fetchone()["cnt"] == 0
 
         # 3. Historical failed contact retry remains blocked
         with get_db_conn() as conn:

@@ -7,7 +7,7 @@ from typing import Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from api.config import get_settings
 from api.db import get_db_conn
@@ -95,11 +95,18 @@ async def list_students(
     page_size = min(max(1, page_size), 100)
     offset = (page - 1) * page_size
 
-    conditions = ["s.demo_run_id IS NULL"]
+    conditions = [
+        "s.demo_run_id IS NULL",
+        "COALESCE(s.is_historical, FALSE) = FALSE",
+        "NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)",
+    ]
     params: list = []
     if not include_test:
         conditions.append(
             "s.ia_number NOT LIKE 'IA-TEST%%' AND s.ia_number NOT LIKE 'IA-DUMMY%%' "
+            "AND s.ia_number NOT LIKE 'IA-DMVERIFY%%' AND s.ia_number NOT LIKE 'IA-SIM%%' "
+            "AND s.ia_number NOT LIKE 'IA-PR-%%' AND s.ia_number NOT LIKE 'PYTEST%%' "
+            "AND s.ia_number NOT LIKE 'IA-HIST%%' AND s.ia_number NOT LIKE 'IA-PDFTEST%%' "
             "AND s.ia_number NOT LIKE 'IA64278%%' AND s.ia_number NOT LIKE 'IA74278%%'"
         )
     if q:
@@ -173,16 +180,25 @@ async def list_students(
                 r["is_test_record"] = r["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
                 r["eligibility_label"] = "Historical Student" if r.get("is_historical_student") else "New Eligible Admission"
 
+            eligible_filter = (
+                "demo_run_id IS NULL AND COALESCE(is_historical, FALSE) = FALSE "
+                "AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = students.ia_number) "
+                "AND ia_number NOT LIKE 'IA-TEST%' AND ia_number NOT LIKE 'IA-DUMMY%' "
+                "AND ia_number NOT LIKE 'IA-DMVERIFY%' AND ia_number NOT LIKE 'IA-SIM%' "
+                "AND ia_number NOT LIKE 'IA-PR-%' AND ia_number NOT LIKE 'PYTEST%' "
+                "AND ia_number NOT LIKE 'IA-HIST%' AND ia_number NOT LIKE 'IA-PDFTEST%' "
+                "AND ia_number NOT LIKE 'IA64278%' AND ia_number NOT LIKE 'IA74278%'"
+            )
             cur.execute(
-                "SELECT DISTINCT board FROM students WHERE demo_run_id IS NULL AND board IS NOT NULL ORDER BY board"
+                f"SELECT DISTINCT board FROM students WHERE {eligible_filter} AND board IS NOT NULL ORDER BY board"
             )
             boards = [r["board"] for r in cur.fetchall()]
             cur.execute(
-                "SELECT DISTINCT class_grade FROM students WHERE demo_run_id IS NULL AND class_grade IS NOT NULL ORDER BY class_grade"
+                f"SELECT DISTINCT class_grade FROM students WHERE {eligible_filter} AND class_grade IS NOT NULL ORDER BY class_grade"
             )
             classes = [r["class_grade"] for r in cur.fetchall()]
             cur.execute(
-                "SELECT DISTINCT academic_year FROM students WHERE demo_run_id IS NULL AND academic_year IS NOT NULL AND academic_year != '' ORDER BY academic_year DESC"
+                f"SELECT DISTINCT academic_year FROM students WHERE {eligible_filter} AND academic_year IS NOT NULL AND academic_year != '' ORDER BY academic_year DESC"
             )
             years = [r["academic_year"] for r in cur.fetchall()]
 
@@ -291,8 +307,73 @@ async def get_student_profile(ia_number: str):
             }
 
 
+class PreRecordWhatsAppConsentIn(BaseModel):
+    phone: str
+    consent_granted: bool = True
+    consent_source: str = "admission_form_staff_verified"
+    consent_date: str = Field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat())
+
+
+@ui_router.post("/whatsapp-consent", dependencies=[Depends(require_role("admin", "counselor"))])
+async def prerecord_parent_whatsapp_consent(body: PreRecordWhatsAppConsentIn):
+    """Pre-record authoritative parent WhatsApp consent by phone number before first payment arrives."""
+    from services.payment_first_sync_service import is_historical_phone
+
+    if is_historical_phone(body.phone):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: phone belongs to a historical student.",
+        )
+    try:
+        norm_phone = normalize_indian_phone(body.phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        parsed_dt = datetime.fromisoformat(body.consent_date.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid consent_date format; use YYYY-MM-DD.") from exc
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO whatsapp_consent_records (
+                    phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (phone) DO UPDATE SET
+                    consent_granted = EXCLUDED.consent_granted,
+                    opt_out = EXCLUDED.opt_out,
+                    consent_source = EXCLUDED.consent_source,
+                    consent_timestamp = EXCLUDED.consent_timestamp,
+                    updated_at = NOW()
+                RETURNING consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                """,
+                (norm_phone, body.consent_granted, not body.consent_granted, body.consent_source, parsed_dt),
+            )
+            rec = cur.fetchone()
+    return {
+        "masked_phone": mask_phone(norm_phone),
+        "whatsapp_consent": body.consent_granted,
+        "consent_record": rec,
+    }
+
+
 @ui_router.post("/students/{ia_number}/whatsapp-consent", dependencies=[Depends(require_role("admin"))])
 async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentIn):
+    from services.payment_first_sync_service import (
+        dispatch_pending_whatsapp_after_consent,
+        is_historical_student,
+    )
+
+    if is_historical_student(ia_number):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot enable WhatsApp automation for historical students.",
+        )
+
     try:
         parsed_dt = datetime.fromisoformat(body.consent_date.replace("Z", "+00:00"))
         if parsed_dt.tzinfo is None:
@@ -339,11 +420,17 @@ async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentI
                 "UPDATE students SET whatsapp_consent = %s, updated_at = NOW() WHERE ia_number = %s",
                 (body.consent_granted, ia_number),
             )
-            return {
-                "ia_number": ia_number,
-                "whatsapp_consent": body.consent_granted,
-                "consent_record": rec,
-            }
+
+    dispatch_res = None
+    if body.consent_granted:
+        dispatch_res = await dispatch_pending_whatsapp_after_consent(ia_number)
+
+    return {
+        "ia_number": ia_number,
+        "whatsapp_consent": body.consent_granted,
+        "consent_record": rec,
+        "post_consent_dispatch": dispatch_res,
+    }
 
 
 @ui_router.get("/admissions/{ia_number}/tracker", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
@@ -501,11 +588,18 @@ async def list_payments(
     page_size = min(max(1, page_size), 100)
     offset = (page - 1) * page_size
 
-    conditions = ["p.demo_run_id IS NULL"]
+    conditions = [
+        "p.demo_run_id IS NULL",
+        "COALESCE(s.is_historical, FALSE) = FALSE",
+        "NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = p.ia_number)",
+    ]
     params: list = []
     if not include_test:
         conditions.append(
             "p.ia_number NOT LIKE 'IA-TEST%%' AND p.ia_number NOT LIKE 'IA-DUMMY%%' "
+            "AND p.ia_number NOT LIKE 'IA-DMVERIFY%%' AND p.ia_number NOT LIKE 'IA-SIM%%' "
+            "AND p.ia_number NOT LIKE 'IA-PR-%%' AND p.ia_number NOT LIKE 'PYTEST%%' "
+            "AND p.ia_number NOT LIKE 'IA-HIST%%' AND p.ia_number NOT LIKE 'IA-PDFTEST%%' "
             "AND p.ia_number NOT LIKE 'IA64278%%' AND p.ia_number NOT LIKE 'IA74278%%'"
         )
     if q:
@@ -562,8 +656,9 @@ async def list_payments(
                        s.agreed_fee::float AS agreed_fee, s.balance_fee::float AS balance_fee, s.next_due_date
                 FROM payment_first_fee_seen pffs
                 LEFT JOIN students s ON s.ia_number = pffs.roll_no
-                WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%'
-                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                WHERE (pffs.receipt_verification_status ILIKE '%%pending verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%')
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
                 LIMIT 50
                 """
@@ -581,12 +676,15 @@ async def list_payments(
 
 @ui_router.get("/receipts", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
 @ui_router.get("/invoices", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])
-async def list_invoices(include_test: bool = True):
+async def list_invoices(include_test: bool = False):
     settings = get_settings()
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             test_cond = "" if include_test else (
                 "AND s.ia_number NOT LIKE 'IA-TEST%' AND s.ia_number NOT LIKE 'IA-DUMMY%' "
+                "AND s.ia_number NOT LIKE 'IA-DMVERIFY%' AND s.ia_number NOT LIKE 'IA-SIM%' "
+                "AND s.ia_number NOT LIKE 'IA-PR-%' AND s.ia_number NOT LIKE 'PYTEST%' "
+                "AND s.ia_number NOT LIKE 'IA-HIST%' AND s.ia_number NOT LIKE 'IA-PDFTEST%' "
                 "AND s.ia_number NOT LIKE 'IA64278%' AND s.ia_number NOT LIKE 'IA74278%'"
             )
             cur.execute(
@@ -627,7 +725,10 @@ async def list_invoices(include_test: bool = True):
                            ORDER BY bq.created_at DESC LIMIT 1
                        ) AS queue_status
                 FROM students s
-                WHERE s.demo_run_id IS NULL {test_cond}
+                WHERE s.demo_run_id IS NULL
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
+                  {test_cond}
                 ORDER BY s.updated_at DESC
                 LIMIT 200
                 """
@@ -954,6 +1055,26 @@ async def get_integrations_status():
                 "missing": "WHATSAPP_SEND_ENABLED=false (manual/safe hold)." if not settings.whatsapp_send_enabled else None,
             },
             {
+                "key": "wati_sandbox",
+                "name": "WATI API v3 / Sandbox",
+                "status": "Disabled (Safety Flag)"
+                if not settings.whatsapp_send_enabled
+                else (
+                    f"Configured ({settings.wati_mode})"
+                    if (settings.wati_api_key and settings.wati_base_url)
+                    else "Not configured"
+                ),
+                "mode": settings.wati_mode,
+                "send_enabled": settings.whatsapp_send_enabled,
+                "api_configured": bool((settings.wati_api_key or "").strip() and (settings.wati_base_url or "").strip()),
+                "webhook_auth_configured": bool((settings.wati_webhook_secret or "").strip()),
+                "missing": (
+                    "WATI_API_KEY / WATI_BASE_URL not configured yet."
+                    if not (settings.wati_api_key and settings.wati_base_url)
+                    else ("WHATSAPP_SEND_ENABLED=false (safe hold; webhook active)." if not settings.whatsapp_send_enabled else None)
+                ),
+            },
+            {
                 "key": "python_automation",
                 "name": "Python Automation Engine",
                 "status": worker_summary["status"],
@@ -1075,6 +1196,12 @@ async def test_integration(name: str):
             return await WhatsAppClient().verify_connection()
         except Exception as exc:
             return {"name": "whatsapp", "ok": False, "detail": f"WhatsApp Cloud API check failed: {exc}"}
+    if name in ("wati", "wati_sandbox"):
+        from integrations.wati import WatiClient
+        try:
+            return await WatiClient().verify_connection()
+        except Exception as exc:
+            return {"name": name, "ok": False, "detail": f"WATI API v3 check failed: {exc}"}
     return {
         "name": name,
         "ok": True,
@@ -1135,6 +1262,29 @@ async def get_whatsapp_summary():
         "counters": {k: int(counts.get(k) or 0) for k in ("pending", "api_accepted", "delivered", "read", "failed", "consent_blocked")},
         "outbox": outbox_rows,
     }
+
+
+@ui_router.get("/wati/webhook-events", dependencies=[Depends(require_role("admin"))])
+async def list_wati_webhook_events():
+    """Return latest masked WATI webhook events stored in PostgreSQL for audit and deduplication checks."""
+    from services.wati_webhook_service import ensure_wati_schema
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            ensure_wati_schema(cur)
+            cur.execute(
+                """
+                SELECT id, event_key, event_type, status_string, wati_message_id,
+                       local_message_id, whatsapp_message_id, channel_phone_masked,
+                       sender_masked, bsuid, signature_verified, auth_method,
+                       processing_status, error_code, error_message, raw_payload_masked, received_at
+                FROM wati_webhook_events
+                ORDER BY received_at DESC, id DESC
+                LIMIT 50
+                """
+            )
+            rows = cur.fetchall()
+            return {"events": rows}
 
 
 @ui_router.get("/integrations/geniecampus/status", dependencies=[Depends(require_role("admin", "accountant", "counselor"))])

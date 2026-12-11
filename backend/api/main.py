@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,6 +24,25 @@ from api.ui_routes import ui_router
 from mocks.mock_routes import mock_router
 from services.payment_first_sync_service import payment_first_sync_loop
 from worker.main import worker_loop
+
+_QUERY_SECRET_RE = re.compile(r"([?&](?:token|secret|webhook_token)=)[^&\s\"]+", re.IGNORECASE)
+
+
+class _AccessLogSecretFilter(logging.Filter):
+    """Redact webhook query secrets before uvicorn access logs are emitted."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and record.args:
+            record.args = tuple(
+                _QUERY_SECRET_RE.sub(r"\1***REDACTED***", a) if isinstance(a, str) else a
+                for a in record.args
+            )
+        if isinstance(record.msg, str) and any(k in record.msg.lower() for k in ("token=", "secret=")):
+            record.msg = _QUERY_SECRET_RE.sub(r"\1***REDACTED***", record.msg)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_AccessLogSecretFilter())
 
 limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
 

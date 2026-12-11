@@ -46,10 +46,14 @@ def mask_phone(phone: Optional[str]) -> str:
     """Mask a phone number for logs (e.g. +919876543210 -> +91******3210)."""
     if not phone:
         return ""
-    s = str(phone)
+    s = str(phone).strip()
+    if s.lower().startswith("sandbox:"):
+        s = s.split(":", 1)[1].strip()
     if len(s) <= 4:
         return "****"
     if len(s) >= 13 and s.startswith("+91"):
+        return f"+91******{s[-4:]}"
+    if len(s) == 12 and s.startswith("91"):
         return f"+91******{s[-4:]}"
     return f"****{s[-4:]}"
 
@@ -100,6 +104,69 @@ def verify_meta_whatsapp_signature(payload_bytes: bytes, signature_header: Optio
     if not hmac.compare_digest(provided, expected):
         return False, "Invalid Meta webhook signature"
     return True, "ok"
+
+
+def _verify_hmac_sha256_header(secret: str, payload_bytes: bytes, signature_header: str) -> bool:
+    provided = signature_header.strip()
+    if provided.lower().startswith("sha256="):
+        provided = provided[7:].strip()
+    provided_lower = provided.lower()
+    expected = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided_lower, expected)
+
+
+def verify_wati_webhook_request(
+    request: Request,
+    payload_bytes: bytes,
+) -> tuple[bool, str, str]:
+    """
+    Verify incoming WATI webhook authentication against WATI_WEBHOOK_SECRET.
+
+    Per WATI docs, WhatsApp event webhooks do not guarantee a universal built-in
+    HMAC header across plans/versions, while gateway/Astra webhooks support
+    HMAC-SHA256 (`X-Hub-Signature-256` / `X-Astra-Signature` / `X-Wati-Signature`),
+    custom authorization headers (`Authorization: Bearer <secret>`,
+    `X-Wati-Webhook-Secret`, `X-Webhook-Secret`, `X-Webhook-Token`), or URL query
+    tokens (`?token=<secret>` / `?secret=<secret>`). Rejects unauthenticated
+    requests in production whenever WATI_WEBHOOK_SECRET is missing or mismatched.
+    """
+    settings = get_settings()
+    secret = (settings.wati_webhook_secret or "").strip()
+    if not secret and settings.app_env != "production" and settings.wati_mode == "mock":
+        secret = (settings.webhook_secret or "").strip()
+    if not secret:
+        return False, "none", "WATI_WEBHOOK_SECRET is not configured"
+
+    headers = request.headers
+    for hdr_name in ("x-wati-signature", "x-astra-signature", "x-hub-signature-256", "x-webhook-signature"):
+        sig_val = headers.get(hdr_name)
+        if sig_val:
+            if _verify_hmac_sha256_header(secret, payload_bytes, sig_val):
+                return True, f"hmac:{hdr_name}", "ok"
+            return False, f"hmac:{hdr_name}", f"Invalid {hdr_name} signature"
+
+    auth_hdr = (headers.get("authorization") or "").strip()
+    if auth_hdr:
+        token_val = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr
+        if hmac.compare_digest(token_val, secret):
+            return True, "header:authorization", "ok"
+        return False, "header:authorization", "Invalid Authorization token"
+
+    for hdr_name in ("x-wati-webhook-secret", "x-webhook-secret", "x-webhook-token"):
+        hdr_val = headers.get(hdr_name)
+        if hdr_val is not None:
+            if hmac.compare_digest(hdr_val.strip(), secret):
+                return True, f"header:{hdr_name}", "ok"
+            return False, f"header:{hdr_name}", f"Invalid {hdr_name} token"
+
+    for q_name in ("token", "secret", "webhook_token"):
+        q_val = request.query_params.get(q_name)
+        if q_val is not None:
+            if hmac.compare_digest(q_val.strip(), secret):
+                return True, f"query:{q_name}", "ok"
+            return False, f"query:{q_name}", f"Invalid query {q_name}"
+
+    return False, "none", "Missing WATI webhook authentication credentials"
 
 
 _WEBHOOK_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
@@ -160,8 +227,38 @@ def verify_geniecampus_webhook_signature(
     return True, "ok"
 
 
-_PII_PHONE_KEYS = {"mobile_number", "secondary_contact", "parent_mobile", "student_mobile", "phone", "parent_phone", "student_phone"}
-_PII_REDACT_KEYS = {"password", "token", "activation_url", "api_key", "secret"}
+_PII_PHONE_KEYS = {
+    "mobile_number",
+    "secondary_contact",
+    "parent_mobile",
+    "student_mobile",
+    "phone",
+    "parent_phone",
+    "student_phone",
+    "waid",
+    "channelphonenumber",
+    "phonenumber",
+    "phone_number",
+    "whatsappnumber",
+    "recipient",
+    "target",
+    "from",
+}
+_PII_REDACT_KEYS = {
+    "password",
+    "token",
+    "activation_url",
+    "api_key",
+    "secret",
+    "authorization",
+    "webhook_secret",
+    "wati_api_key",
+    "wati_webhook_secret",
+    "access_token",
+    "bearer",
+    "x-wati-webhook-secret",
+    "x-webhook-secret",
+}
 
 
 def mask_pii_payload(obj: Any) -> Any:
@@ -174,7 +271,7 @@ def mask_pii_payload(obj: Any) -> Any:
                 masked[k] = "***REDACTED***"
             elif kl in _PII_PHONE_KEYS and isinstance(v, str):
                 masked[k] = mask_phone(v)
-            elif kl == "email" and isinstance(v, str) and "@" in v:
+            elif kl in ("email", "operatoremail", "operator_email") and isinstance(v, str) and "@" in v:
                 local, dom = v.split("@", 1)
                 masked[k] = f"{local[:2]}***@{dom}"
             else:
