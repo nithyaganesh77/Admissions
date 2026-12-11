@@ -46,6 +46,9 @@ export interface StudentRow {
   is_test_record?: boolean;
   is_historical_student?: boolean;
   eligibility_label?: string;
+  is_archived?: boolean;
+  archived_at?: string | null;
+  archive_reason?: string | null;
   updated_at?: string;
 }
 

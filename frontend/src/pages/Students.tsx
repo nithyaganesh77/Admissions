@@ -1,8 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ChevronLeft, ChevronRight, MessageSquare, RefreshCw, Search, Users } from 'lucide-react';
+import {
+  Archive,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  MessageSquare,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import { apiFetch, formatDateIN, formatINR } from '../api';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser, StudentRow } from '../types';
+
+const PARENT_OPT_IN_LINK =
+  'https://wa.me/919500083934?text=I%20consent%20to%20receive%20Intellekt%20Academy%20fee%20acknowledgements%20and%20class%20updates%20on%20WhatsApp';
 
 interface StudentsProps {
   user: AuthUser;
@@ -19,6 +34,8 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [classGrade, setClassGrade] = useState('All');
   const [paymentStatus, setPaymentStatus] = useState('All');
   const [consentStatus, setConsentStatus] = useState('All');
+  const [archivedView, setArchivedView] = useState<'active' | 'archived'>('active');
+  const [archivedCount, setArchivedCount] = useState(0);
   const [academicYear, setAcademicYear] = useState('All');
   const [pendingConsentCount, setPendingConsentCount] = useState(0);
   const [selectedIas, setSelectedIas] = useState<string[]>([]);
@@ -26,6 +43,10 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [bulkDate, setBulkDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkMsg, setBulkMsg] = useState<string | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<{ mode: 'remove' | 'restore'; student: StudentRow } | null>(null);
+  const [archiveReason, setArchiveReason] = useState('Removed by administrator');
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [filterOpts, setFilterOpts] = useState<{ boards: string[]; classes: string[]; academic_years: string[] }>({
     boards: [],
     classes: [],
@@ -35,6 +56,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [error, setError] = useState<string | null>(null);
 
   const canManageConsent = user.role === 'admin' || user.role === 'counselor';
+  const isAdmin = user.role === 'admin';
 
   const load = async (targetPage = page, silent = false) => {
     if (!silent) setLoading(true);
@@ -43,6 +65,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       const params = new URLSearchParams({
         page: String(targetPage),
         page_size: String(pageSize),
+        archived: archivedView,
       });
       if (q.trim()) params.set('q', q.trim());
       if (board !== 'All') params.set('board', board);
@@ -56,10 +79,11 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       setItems(nextItems);
       setTotal(res.total || 0);
       setPendingConsentCount(res.pending_consent_count || 0);
+      setArchivedCount(res.archived_count || 0);
       if (silent) {
         const selectableSet = new Set(
           nextItems
-            .filter((s) => !s.is_historical_student && !s.whatsapp_opt_out && !s.whatsapp_consent)
+            .filter((s) => !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent)
             .map((s) => s.ia_number)
         );
         setSelectedIas((prev) => prev.filter((id) => selectableSet.has(id)));
@@ -80,13 +104,51 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   useEffect(() => {
     load(1, false);
     setPage(1);
-  }, [board, classGrade, paymentStatus, consentStatus, academicYear]);
+  }, [board, classGrade, paymentStatus, consentStatus, academicYear, archivedView]);
 
   useAutoRefresh(() => load(page, true), 15000, Boolean(user?.token));
 
   const selectablePending = items.filter(
-    (s) => !s.is_historical_student && !s.whatsapp_opt_out && !s.whatsapp_consent
+    (s) => !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent
   );
+
+  const handleConfirmArchiveAction = async () => {
+    if (!confirmTarget) return;
+    setArchiveBusy(true);
+    setError(null);
+    setBulkMsg(null);
+    try {
+      const ia = confirmTarget.student.ia_number;
+      if (confirmTarget.mode === 'remove') {
+        await apiFetch(`/students/${encodeURIComponent(ia)}/remove`, user.token, {
+          method: 'POST',
+          body: JSON.stringify({ reason: archiveReason.trim() || 'Removed by administrator' }),
+        });
+        setBulkMsg(`Removed ${confirmTarget.student.student_name} (${ia}) from active dashboard. Payment history & audit records preserved.`);
+      } else {
+        await apiFetch(`/students/${encodeURIComponent(ia)}/restore`, user.token, {
+          method: 'POST',
+        });
+        setBulkMsg(`Restored ${confirmTarget.student.student_name} (${ia}) to active students.`);
+      }
+      setConfirmTarget(null);
+      await load(page, false);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to update student archive status.');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleCopyOptInLink = async () => {
+    try {
+      await navigator.clipboard.writeText(PARENT_OPT_IN_LINK);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2500);
+    } catch {
+      setCopiedLink(false);
+    }
+  };
 
   const toggleSelect = (iaNumber: string) => {
     setSelectedIas((prev) =>
@@ -150,7 +212,28 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
             Students appear automatically after their first positive payment in GenieCampus.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setArchivedView('active')}
+              className={`px-2.5 py-1 rounded-md font-medium ${
+                archivedView === 'active' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              Active Students
+            </button>
+            <button
+              type="button"
+              onClick={() => setArchivedView('archived')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium ${
+                archivedView === 'archived' ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <Archive className="h-3 w-3" />
+              Removed ({archivedCount})
+            </button>
+          </div>
           <span className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 font-medium">
             Auto-refresh: 15s
           </span>
@@ -166,6 +249,25 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
           </button>
         </div>
       </div>
+
+      {/* Automatic Parent WhatsApp Opt-In Bar */}
+      {archivedView === 'active' && (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+          <div className="text-emerald-950">
+            <span className="font-semibold">Automatic Parent WhatsApp Opt-In:</span> Ask parents at admission to message{' '}
+            <span className="font-mono font-semibold">CONSENT</span> or <span className="font-mono font-semibold">YES</span> to{' '}
+            <span className="font-semibold">+91 95000 83934</span> from their WhatsApp — consent syncs and PDFs send automatically.
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyOptInLink}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-800 font-semibold shrink-0 self-start sm:self-auto"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            {copiedLink ? 'Copied Opt-In Link' : 'Copy Parent Opt-In Link'}
+          </button>
+        </div>
+      )}
 
       {/* Search & Filters */}
       <form
@@ -349,25 +451,26 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                 <th className="px-4 py-3 text-right">Pending</th>
                 <th className="px-4 py-3">Next Due</th>
                 <th className="px-4 py-3">Receipt & WhatsApp</th>
+                {isAdmin && <th className="px-4 py-3 text-right">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {loading ? (
                 <tr>
-                  <td colSpan={canManageConsent ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={canManageConsent ? (isAdmin ? 9 : 8) : (isAdmin ? 8 : 7)} className="px-4 py-10 text-center text-xs text-slate-500">
                     Loading students...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={canManageConsent ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
-                    No matching students found.
+                  <td colSpan={canManageConsent ? (isAdmin ? 9 : 8) : (isAdmin ? 8 : 7)} className="px-4 py-10 text-center text-xs text-slate-500">
+                    {archivedView === 'archived' ? 'No removed students found.' : 'No matching students found.'}
                   </td>
                 </tr>
               ) : (
                 items.map((s) => {
                   const isEligibleForConsentConfirm =
-                    !s.is_historical_student && !s.whatsapp_opt_out && !s.whatsapp_consent;
+                    !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent;
                   return (
                   <tr
                     key={s.ia_number}
@@ -493,6 +596,34 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                         ) : null}
                       </div>
                     </td>
+                    {isAdmin && (
+                      <td className="px-4 py-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {!s.is_historical_student && (
+                          s.is_archived ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmTarget({ mode: 'restore', student: s })}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Restore Student
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setArchiveReason('Removed by administrator');
+                                setConfirmTarget({ mode: 'remove', student: s });
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Remove Student
+                            </button>
+                          )
+                        )}
+                      </td>
+                    )}
                   </tr>
                   );
                 })
@@ -532,6 +663,69 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
           </div>
         </div>
       </div>
+
+      {/* Confirmation Dialog for Remove / Restore */}
+      {confirmTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900">
+              {confirmTarget.mode === 'remove' ? 'Confirm Remove Student' : 'Confirm Restore Student'}
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600">
+              {confirmTarget.mode === 'remove' ? (
+                <>
+                  Remove <span className="font-semibold text-slate-900">{confirmTarget.student.student_name}</span> (
+                  <span className="font-mono">{confirmTarget.student.ia_number}</span>) from the active dashboard? Future
+                  GenieCampus polling, documents, contact sync, and pending WhatsApp jobs will stop immediately while
+                  preserving payment history, generated PDFs, existing Google Contacts, and audit logs.
+                </>
+              ) : (
+                <>
+                  Restore <span className="font-semibold text-slate-900">{confirmTarget.student.student_name}</span> (
+                  <span className="font-mono">{confirmTarget.student.ia_number}</span>) back to the active dashboard?
+                </>
+              )}
+            </p>
+            {confirmTarget.mode === 'remove' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Removal Reason</label>
+                <input
+                  type="text"
+                  value={archiveReason}
+                  onChange={(e) => setArchiveReason(e.target.value)}
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={archiveBusy}
+                onClick={() => setConfirmTarget(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={archiveBusy}
+                onClick={handleConfirmArchiveAction}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold text-white disabled:opacity-50 ${
+                  confirmTarget.mode === 'remove'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {archiveBusy
+                  ? 'Processing...'
+                  : confirmTarget.mode === 'remove'
+                  ? 'Confirm Remove'
+                  : 'Confirm Restore'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

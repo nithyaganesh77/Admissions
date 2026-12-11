@@ -1,3 +1,4 @@
+import json
 import re
 import time
 import uuid
@@ -34,6 +35,10 @@ class WhatsAppConsentIn(BaseModel):
         if not cleaned:
             raise ValueError("Field is required and cannot be empty")
         return cleaned
+
+
+class StudentArchiveIn(BaseModel):
+    reason: Optional[str] = "Removed by administrator"
 
 
 class BulkWhatsAppConsentIn(BaseModel):
@@ -119,6 +124,7 @@ async def list_students(
     academic_year: Optional[str] = None,
     payment_status: Optional[str] = None,
     consent_status: Optional[str] = None,
+    archived: str = "active",
     include_test: bool = False,
     page: int = 1,
     page_size: int = 25,
@@ -132,6 +138,11 @@ async def list_students(
         "COALESCE(s.is_historical, FALSE) = FALSE",
         "NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)",
     ]
+    archived_mode = (archived or "active").strip().lower()
+    if archived_mode == "archived":
+        conditions.append("COALESCE(s.is_archived, FALSE) = TRUE")
+    elif archived_mode != "all":
+        conditions.append("COALESCE(s.is_archived, FALSE) = FALSE")
     params: list = []
     if not include_test:
         conditions.append(
@@ -213,6 +224,8 @@ async def list_students(
                        s.balance_fee::float AS balance_fee, s.next_due_date, s.payment_status,
                        s.onboarding_status, s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
                        s.whatsapp_consent, s.updated_at,
+                       COALESCE(s.is_archived, FALSE) AS is_archived,
+                       s.archived_at, s.archive_reason,
                        COALESCE(wcr.opt_out, FALSE) AS whatsapp_opt_out,
                        COALESCE(wcr.consent_granted, FALSE) AS wcr_consent_granted,
                        wcr.consent_source AS whatsapp_consent_source,
@@ -290,6 +303,7 @@ async def list_students(
                 FROM students s
                 {consent_join}
                 WHERE {s_eligible_filter}
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.paid_amount, 0) > 0
                   AND COALESCE(wcr.opt_out, FALSE) = FALSE
                   AND COALESCE(wcr.consent_granted, FALSE) = FALSE
@@ -299,15 +313,25 @@ async def list_students(
             pending_consent_count = int((cur.fetchone() or {}).get("cnt") or 0)
 
             cur.execute(
-                f"SELECT DISTINCT board FROM students WHERE {eligible_filter} AND board IS NOT NULL ORDER BY board"
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM students s
+                WHERE {s_eligible_filter}
+                  AND COALESCE(s.is_archived, FALSE) = TRUE
+                """
+            )
+            archived_count = int((cur.fetchone() or {}).get("cnt") or 0)
+
+            cur.execute(
+                f"SELECT DISTINCT board FROM students WHERE {eligible_filter} AND COALESCE(is_archived, FALSE) = FALSE AND board IS NOT NULL ORDER BY board"
             )
             boards = [r["board"] for r in cur.fetchall()]
             cur.execute(
-                f"SELECT DISTINCT class_grade FROM students WHERE {eligible_filter} AND class_grade IS NOT NULL ORDER BY class_grade"
+                f"SELECT DISTINCT class_grade FROM students WHERE {eligible_filter} AND COALESCE(is_archived, FALSE) = FALSE AND class_grade IS NOT NULL ORDER BY class_grade"
             )
             classes = [r["class_grade"] for r in cur.fetchall()]
             cur.execute(
-                f"SELECT DISTINCT academic_year FROM students WHERE {eligible_filter} AND academic_year IS NOT NULL AND academic_year != '' ORDER BY academic_year DESC"
+                f"SELECT DISTINCT academic_year FROM students WHERE {eligible_filter} AND COALESCE(is_archived, FALSE) = FALSE AND academic_year IS NOT NULL AND academic_year != '' ORDER BY academic_year DESC"
             )
             years = [r["academic_year"] for r in cur.fetchall()]
 
@@ -316,6 +340,7 @@ async def list_students(
         "page": page,
         "page_size": page_size,
         "pending_consent_count": pending_consent_count,
+        "archived_count": archived_count,
         "items": rows,
         "filters": {"boards": boards, "classes": classes, "academic_years": years},
     }
@@ -479,6 +504,7 @@ async def prerecord_parent_whatsapp_consent(body: PreRecordWhatsAppConsentIn):
                 WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
                     = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
                   AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
                 RETURNING s.ia_number
@@ -544,13 +570,16 @@ async def bulk_record_student_whatsapp_consent(body: BulkWhatsAppConsentIn):
                     continue
 
                 cur.execute(
-                    "SELECT ia_number, parent_phone, demo_run_id FROM students WHERE ia_number = %s LIMIT 1",
+                    "SELECT ia_number, parent_phone, demo_run_id, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1",
                     (ia_number,),
                 )
                 stu = cur.fetchone()
                 if not stu or stu.get("demo_run_id") is not None:
                     counts["not_found"] += 1
                     results.append({"ia_number": ia_number, "status": "not_found"})
+                    continue
+                if stu.get("is_archived"):
+                    results.append({"ia_number": ia_number, "status": "skipped_archived"})
                     continue
 
                 if is_historical_phone(stu["parent_phone"]):
@@ -656,10 +685,12 @@ async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentI
 
     with get_db_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT ia_number, parent_phone FROM students WHERE ia_number = %s LIMIT 1", (ia_number,))
+            cur.execute("SELECT ia_number, parent_phone, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1", (ia_number,))
             stu = cur.fetchone()
             if not stu:
                 raise HTTPException(status_code=404, detail="Student not found")
+            if stu.get("is_archived"):
+                raise HTTPException(status_code=400, detail="Student is archived. Restore student before updating consent.")
 
             try:
                 norm_phone = normalize_indian_phone(stu["parent_phone"])
@@ -704,6 +735,209 @@ async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentI
         "consent_record": rec,
         "post_consent_dispatch": dispatch_res,
     }
+
+
+@ui_router.post("/students/{ia_number}/remove")
+async def remove_student(
+    ia_number: str,
+    body: Optional[StudentArchiveIn] = None,
+    user: dict = Depends(require_role("admin")),
+):
+    """
+    Soft-delete / archive an active post-cutover student from the dashboard.
+    Stops future polling re-import, document generation, contact sync, and WhatsApp sending
+    while preserving payment history, receipts, Google Contacts, and audit records.
+    """
+    from api.routes import _write_audit
+    from services.payment_first_sync_service import is_historical_student
+
+    if is_historical_student(ia_number):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot modify historical student records.",
+        )
+
+    reason = ((body.reason if body else None) or "Removed by administrator").strip() or "Removed by administrator"
+    actor = str(user.get("username") or "admin")
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT ia_number, student_name, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1",
+                (ia_number,),
+            )
+            stu = cur.fetchone()
+            if not stu:
+                raise HTTPException(status_code=404, detail="Student not found")
+            if stu["is_archived"]:
+                return {
+                    "ia_number": ia_number,
+                    "is_archived": True,
+                    "already_archived": True,
+                    "cancelled_jobs": 0,
+                    "cancelled_billing": 0,
+                    "cancelled_outbox": 0,
+                }
+
+            cur.execute(
+                """
+                UPDATE students
+                SET is_archived = TRUE,
+                    archived_at = NOW(),
+                    archived_by = %s,
+                    archive_reason = %s,
+                    updated_at = NOW()
+                WHERE ia_number = %s
+                """,
+                (actor, reason[:300], ia_number),
+            )
+            cur.execute(
+                """
+                UPDATE automation_jobs
+                SET status = 'cancelled',
+                    locked_by = NULL,
+                    locked_at = NULL,
+                    last_error = %s,
+                    updated_at = NOW()
+                WHERE ia_number = %s
+                  AND status IN ('pending', 'processing', 'retry_scheduled', 'needs_reconciliation')
+                """,
+                (f"Cancelled: student removed by {actor}", ia_number),
+            )
+            cancelled_jobs = cur.rowcount
+
+            cur.execute(
+                """
+                UPDATE billing_queue
+                SET status = 'Cancelled',
+                    last_error = 'Cancelled: student removed',
+                    paused_reason = 'student_removed',
+                    next_retry_at = NULL
+                WHERE ia_number = %s
+                  AND status IN ('Pending', 'Pending Retry', 'Failed', 'Paused (Invalid Credentials)', 'Requires Manual Correction')
+                """,
+                (ia_number,),
+            )
+            cancelled_billing = cur.rowcount
+
+            cur.execute(
+                """
+                UPDATE whatsapp_outbox
+                SET status = 'cancelled_student_removed',
+                    next_retry_at = NULL,
+                    updated_at = NOW()
+                WHERE ia_number = %s
+                  AND status NOT IN ('sent', 'mock_sent', 'api_accepted', 'delivered', 'read', 'duplicate_prevented')
+                """,
+                (ia_number,),
+            )
+            cancelled_outbox = cur.rowcount
+
+            cur.execute(
+                """
+                UPDATE whatsapp_group_invite_log
+                SET status = 'cancelled_student_removed',
+                    reason = 'Student removed from active dashboard'
+                WHERE ia_number = %s
+                  AND status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                """,
+                (ia_number,),
+            )
+            cancelled_invites = cur.rowcount
+
+            cur.execute(
+                """
+                INSERT INTO automation_logs (workflow_name, ia_number, status, error_message, metadata)
+                VALUES ('student_archive', %s, 'warning', %s, %s::jsonb)
+                """,
+                (
+                    ia_number,
+                    f"Student removed/archived by {actor}: {reason[:240]}",
+                    json.dumps(
+                        {
+                            "actor": actor,
+                            "cancelled_jobs": cancelled_jobs,
+                            "cancelled_billing": cancelled_billing,
+                            "cancelled_outbox": cancelled_outbox,
+                        }
+                    ),
+                ),
+            )
+
+    _write_audit(
+        actor,
+        str(user.get("role") or "admin"),
+        "student_removed",
+        ia_number,
+        details={
+            "reason": reason[:240],
+            "cancelled_jobs": cancelled_jobs,
+            "cancelled_billing": cancelled_billing,
+            "cancelled_outbox": cancelled_outbox,
+            "cancelled_invites": cancelled_invites,
+        },
+    )
+    return {
+        "ia_number": ia_number,
+        "is_archived": True,
+        "already_archived": False,
+        "cancelled_jobs": cancelled_jobs,
+        "cancelled_billing": cancelled_billing,
+        "cancelled_outbox": cancelled_outbox,
+        "cancelled_invites": cancelled_invites,
+    }
+
+
+@ui_router.post("/students/{ia_number}/restore")
+async def restore_student(
+    ia_number: str,
+    user: dict = Depends(require_role("admin")),
+):
+    """Restore an accidentally removed/archived student to the active dashboard without duplicating past sends."""
+    from api.routes import _write_audit
+    from services.payment_first_sync_service import is_historical_student
+
+    if is_historical_student(ia_number):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: cannot modify historical student records.",
+        )
+
+    actor = str(user.get("username") or "admin")
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT ia_number, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1",
+                (ia_number,),
+            )
+            stu = cur.fetchone()
+            if not stu:
+                raise HTTPException(status_code=404, detail="Student not found")
+            if not stu["is_archived"]:
+                return {"ia_number": ia_number, "is_archived": False, "already_active": True}
+
+            cur.execute(
+                """
+                UPDATE students
+                SET is_archived = FALSE,
+                    archived_at = NULL,
+                    archived_by = NULL,
+                    archive_reason = NULL,
+                    updated_at = NOW()
+                WHERE ia_number = %s
+                """,
+                (ia_number,),
+            )
+            cur.execute(
+                """
+                INSERT INTO automation_logs (workflow_name, ia_number, status, error_message)
+                VALUES ('student_archive', %s, 'success', %s)
+                """,
+                (ia_number, f"Student restored to active dashboard by {actor}"),
+            )
+
+    _write_audit(actor, str(user.get("role") or "admin"), "student_restored", ia_number)
+    return {"ia_number": ia_number, "is_archived": False, "already_active": False}
 
 
 @ui_router.get("/admissions/{ia_number}/tracker", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
@@ -864,6 +1098,7 @@ async def list_payments(
     conditions = [
         "p.demo_run_id IS NULL",
         "s.demo_run_id IS NULL",
+        "COALESCE(s.is_archived, FALSE) = FALSE",
         "COALESCE(s.is_historical, FALSE) = FALSE",
         "NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = p.ia_number)",
     ]
@@ -934,6 +1169,7 @@ async def list_payments(
                    OR pffs.receipt_verification_status ILIKE '%%decreased%%'
                    OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
                    OR pffs.receipt_verification_status ILIKE '%%exceeds%%')
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
                 LIMIT 50
@@ -1002,6 +1238,7 @@ async def list_invoices(include_test: bool = False):
                        ) AS queue_status
                 FROM students s
                 WHERE s.demo_run_id IS NULL
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
                   {test_cond}
@@ -1043,6 +1280,7 @@ async def list_invoices(include_test: bool = False):
                 FROM billing_queue bq
                 JOIN students s ON s.id = bq.student_id
                 WHERE s.demo_run_id IS NULL
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                 ORDER BY bq.created_at DESC
                 LIMIT 100
                 """

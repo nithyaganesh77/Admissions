@@ -126,6 +126,23 @@ def is_historical_student(roll_no: str | None) -> bool:
         return True
 
 
+def is_student_archived(roll_no: str | None) -> bool:
+    """Return True if roll_no has been soft-deleted/archived by an administrator."""
+    clean = str(roll_no or "").strip()
+    if not clean:
+        return False
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM students WHERE ia_number = %s AND COALESCE(is_archived, FALSE) = TRUE LIMIT 1",
+                    (clean,),
+                )
+                return cur.fetchone() is not None
+    except Exception:
+        return False
+
+
 def is_historical_phone(raw_phone: str | None) -> bool:
     """
     Return True if raw_phone matches any historical student's parent_phone
@@ -154,6 +171,23 @@ def is_historical_phone(raw_phone: str | None) -> bool:
                 return cur.fetchone() is not None
     except Exception:
         return True
+
+
+def is_student_archived(roll_no: str | None) -> bool:
+    """Return True if roll_no has been soft-deleted/archived by an administrator."""
+    clean = str(roll_no or "").strip()
+    if not clean:
+        return False
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM students WHERE ia_number = %s AND COALESCE(is_archived, FALSE) = TRUE LIMIT 1",
+                    (clean,),
+                )
+                return cur.fetchone() is not None
+    except Exception:
+        return False
 
 
 def get_historical_baseline_entry(roll_no: str) -> dict[str, Any] | None:
@@ -469,6 +503,7 @@ async def sync_confirmed_payments(
     skipped = 0
     skipped_unapproved = 0
     skipped_historical = 0
+    skipped_archived = 0
     unchanged_fees = 0
     flagged_decreased_fees: list[dict[str, Any]] = []
     flagged_overpaid_fees: list[dict[str, Any]] = []
@@ -656,6 +691,11 @@ async def sync_confirmed_payments(
             if event_already_recorded:
                 _bump_fee_watermark(fid, r_no_str)
                 skipped += 1
+                continue
+
+            if existing_student is not None and existing_student.get("is_archived"):
+                _bump_fee_watermark(fid, r_no_str)
+                skipped_archived += 1
                 continue
 
             is_first_payment = existing_student is None or existing_pay_cnt == 0
@@ -939,6 +979,7 @@ async def sync_confirmed_payments(
         "skipped_duplicates": skipped,
         "skipped_unapproved": skipped_unapproved,
         "skipped_historical": skipped_historical,
+        "skipped_archived": skipped_archived,
         "unchanged_fees": unchanged_fees,
         "flagged_decreased_fees": flagged_decreased_fees,
         "flagged_overpaid_fees": flagged_overpaid_fees,
@@ -975,6 +1016,7 @@ async def retry_failed_google_contacts(
                 WHERE gc.sync_status IN ('Failed', 'Held (Stage 3 Pending)')
                   AND s.documind_receipt_no IS NOT NULL
                   AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (
                       SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number
@@ -1002,6 +1044,8 @@ async def retry_failed_google_contacts(
         if (not test_only) and (not get_settings().google_contacts_production_enabled):
             continue
         if is_historical_student(ia_num):
+            continue
+        if row.get("is_archived") or is_student_archived(ia_num):
             continue
 
         is_stage_hold = row.get("current_sync_status") == "Held (Stage 3 Pending)"
@@ -1088,6 +1132,8 @@ async def _deliver_whatsapp_payment_acknowledgement(
 ) -> str:
     if is_historical_student(student_row.get("ia_number")):
         return "skipped_historical_student"
+    if student_row.get("is_archived") or is_student_archived(student_row.get("ia_number")):
+        return "skipped_student_archived"
 
     dm = documind_client or DocuMindClient()
     wa = whatsapp_client or WhatsAppClient()
@@ -1445,6 +1491,8 @@ async def resume_post_receipt_onboarding(
 
     if not student_row:
         return {"status": "student_not_found"}
+    if student_row.get("is_archived"):
+        return {"status": "skipped_student_archived"}
 
     resolved_doc_id = doc_id or (pay_row.get("documind_document_id") if pay_row else None) or student_row.get("documind_document_id")
     resolved_receipt = receipt_no or (pay_row.get("documind_receipt_no") if pay_row else None) or student_row.get("documind_receipt_no")
@@ -1577,6 +1625,7 @@ async def reconcile_and_retry_whatsapp_outbox(
                 FROM whatsapp_outbox wo
                 JOIN students s ON s.ia_number = wo.ia_number
                 WHERE COALESCE(wo.provider, 'meta_cloud') = 'meta_cloud'
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = wo.ia_number)
                   AND (
@@ -1611,6 +1660,8 @@ async def reconcile_and_retry_whatsapp_outbox(
     for row in due_rows:
         ia_num = row["ia_number"]
         if is_historical_student(ia_num):
+            continue
+        if is_student_archived(ia_num):
             continue
         effective_consent = _resolve_effective_whatsapp_consent(row["parent_phone"], row.get("whatsapp_consent"))
         if not effective_consent:
@@ -1751,6 +1802,8 @@ async def dispatch_pending_whatsapp_after_consent(
     """
     if is_historical_student(ia_number):
         return {"status": "blocked_historical_student", "pdf_status": "skipped_historical_student", "invite_status": "skipped_historical_student"}
+    if is_student_archived(ia_number):
+        return {"status": "skipped_student_archived", "pdf_status": "skipped_student_archived", "invite_status": "skipped_student_archived"}
 
     with get_db_conn() as conn:
         with conn.cursor() as cur:
@@ -1880,8 +1933,9 @@ async def process_pending_group_invitations(
                        s.*
                 FROM whatsapp_group_invite_log inv
                 JOIN students s ON s.ia_number = inv.ia_number
-                WHERE inv.status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                WHERE inv.status NOT IN ('sent', 'mock_sent', 'api_accepted', 'cancelled_student_removed')
                   AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND COALESCE(s.paid_amount, 0) > 0
                   AND s.documind_receipt_no IS NOT NULL
@@ -1897,6 +1951,8 @@ async def process_pending_group_invitations(
     for row in pending_rows:
         ia_num = row["ia_number"]
         if is_historical_student(ia_num):
+            continue
+        if row.get("is_archived") or is_student_archived(ia_num):
             continue
 
         # Verify Google Contact synchronization first

@@ -137,7 +137,8 @@ async def retry_billing_queue_item(
                 """
                 SELECT bq.*, s.student_name, s.parent_name, s.parent_phone, s.class_grade,
                        s.board, s.subjects, s.academic_year, s.next_due_date,
-                       s.paid_amount AS total_paid_amount
+                       s.paid_amount AS total_paid_amount,
+                       COALESCE(s.is_archived, FALSE) AS is_archived
                 FROM billing_queue bq
                 JOIN students s ON s.id = bq.student_id
                 WHERE bq.id = %s
@@ -151,6 +152,8 @@ async def retry_billing_queue_item(
 
             if is_historical_student(item["ia_number"]):
                 return {"status": "blocked_historical_student", "queue_id": queue_id}
+            if item.get("is_archived"):
+                return {"status": "skipped_student_archived", "queue_id": queue_id}
 
             if item["status"] == "Completed" and item.get("documind_receipt_no"):
                 return {
@@ -364,6 +367,7 @@ async def retry_due_billing_items(
                 JOIN students s ON s.id = bq.student_id
                 WHERE bq.status = 'Pending Retry'
                   AND (bq.next_retry_at IS NULL OR bq.next_retry_at <= NOW())
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = bq.ia_number)
                 ORDER BY bq.created_at ASC

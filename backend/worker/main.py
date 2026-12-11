@@ -294,6 +294,12 @@ async def execute_job(job: dict[str, Any], timeout_seconds: float = 90.0) -> Non
     if ia_number and is_historical_student(ia_number) and job_type != "railway_fee_poll":
         logger.info("Skipping historical student job %s (%s)", job["id"], ia_number)
         return
+    if ia_number and job_type != "railway_fee_poll":
+        from services.payment_first_sync_service import is_student_archived
+
+        if is_student_archived(ia_number):
+            logger.info("Skipping archived student job %s (%s)", job["id"], ia_number)
+            return
 
     async def _run() -> None:
         if job_type == "railway_fee_poll":

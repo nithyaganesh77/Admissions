@@ -7,6 +7,8 @@ import {
   Download,
   FileText,
   MessageSquare,
+  RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { apiFetch, formatDateIN, formatINR, formatIST, openAuthorizedPdf } from '../api';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
@@ -27,6 +29,9 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const [consentSource, setConsentSource] = useState('Written Admission Form');
   const [savingConsent, setSavingConsent] = useState(false);
   const [consentMsg, setConsentMsg] = useState<string | null>(null);
+  const [archiveModal, setArchiveModal] = useState<'remove' | 'restore' | null>(null);
+  const [archiveReason, setArchiveReason] = useState('Removed by administrator');
+  const [archiveBusy, setArchiveBusy] = useState(false);
   const formInitializedForIaRef = useRef<string | null>(null);
 
   const loadStudent = async (silent = false) => {
@@ -89,6 +94,30 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
       setConsentMsg(err?.message || 'Failed to record WhatsApp consent.');
     } finally {
       setSavingConsent(false);
+    }
+  };
+
+  const handleArchiveAction = async () => {
+    if (!archiveModal) return;
+    setArchiveBusy(true);
+    setError(null);
+    try {
+      if (archiveModal === 'remove') {
+        await apiFetch(`/students/${encodeURIComponent(iaNumber)}/remove`, user.token, {
+          method: 'POST',
+          body: JSON.stringify({ reason: archiveReason.trim() || 'Removed by administrator' }),
+        });
+      } else {
+        await apiFetch(`/students/${encodeURIComponent(iaNumber)}/restore`, user.token, {
+          method: 'POST',
+        });
+      }
+      setArchiveModal(null);
+      await loadStudent(false);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to update student status.');
+    } finally {
+      setArchiveBusy(false);
     }
   };
 
@@ -183,8 +212,100 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
               Receipt PDF ({s.documind_receipt_no})
             </button>
           )}
+          {user.role === 'admin' && !s.is_historical_student && (
+            s.is_archived ? (
+              <button
+                type="button"
+                onClick={() => setArchiveModal('restore')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Restore Student
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setArchiveReason('Removed by administrator');
+                  setArchiveModal('remove');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold"
+              >
+                <Trash2 className="h-4 w-4" />
+                Remove Student
+              </button>
+            )
+          )}
         </div>
       </div>
+
+      {s.is_archived && (
+        <div className="bg-slate-100 border border-slate-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-slate-800">
+          <div>
+            <span className="font-bold">Archived / Removed Student:</span> Automation, GenieCampus re-import, document
+            generation, and WhatsApp sending are paused. Historical payments, receipts, and audit logs remain preserved.
+            {s.archive_reason ? ` Reason: ${s.archive_reason}` : ''}
+          </div>
+          {user.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setArchiveModal('restore')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Restore Student
+            </button>
+          )}
+        </div>
+      )}
+
+      {archiveModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900">
+              {archiveModal === 'remove' ? 'Confirm Remove Student' : 'Confirm Restore Student'}
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600">
+              {archiveModal === 'remove'
+                ? `Remove ${s.student_name} (${s.ia_number}) from the active dashboard? Future automation and polling re-imports will stop while preserving payments, PDFs, existing Google Contacts, and audit trails.`
+                : `Restore ${s.student_name} (${s.ia_number}) to the active dashboard?`}
+            </p>
+            {archiveModal === 'remove' && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Removal Reason</label>
+                <input
+                  type="text"
+                  value={archiveReason}
+                  onChange={(e) => setArchiveReason(e.target.value)}
+                  className="w-full px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={archiveBusy}
+                onClick={() => setArchiveModal(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={archiveBusy}
+                onClick={handleArchiveAction}
+                className={`px-3.5 py-2 rounded-lg text-xs font-semibold text-white disabled:opacity-50 ${
+                  archiveModal === 'remove'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {archiveBusy ? 'Processing...' : archiveModal === 'remove' ? 'Confirm Remove' : 'Confirm Restore'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fee Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
