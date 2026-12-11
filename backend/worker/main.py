@@ -21,9 +21,12 @@ import httpx
 
 from api.config import get_settings
 from api.db import get_db_conn
+from services.billing_queue_service import retry_due_billing_items
 from services.payment_first_sync_service import (
     is_historical_student,
+    reconcile_and_retry_whatsapp_outbox,
     resume_post_receipt_onboarding,
+    retry_failed_google_contacts,
     sync_confirmed_payments,
 )
 
@@ -299,13 +302,14 @@ async def execute_job(job: dict[str, Any], timeout_seconds: float = 90.0) -> Non
             return
 
         if job_type == "post_receipt_onboarding":
-            if not ia_number:
-                raise ValueError("ia_number required for post_receipt_onboarding")
+            if not ia_number and not payload.get("transaction_ref"):
+                raise ValueError("ia_number or transaction_ref required for post_receipt_onboarding")
             res = await resume_post_receipt_onboarding(
+                transaction_ref=payload.get("transaction_ref"),
                 ia_number=ia_number,
-                is_first_payment=bool(payload.get("is_first_payment", True)),
+                is_first_payment=payload.get("is_first_payment"),
             )
-            if res.get("status") == "blocked_historical":
+            if res.get("status") in ("blocked_historical", "blocked_historical_student"):
                 return
             if str(res.get("contact_sync_status") or "").startswith("Failed"):
                 raise RuntimeError(str(res.get("contact_sync_status")))
@@ -338,8 +342,43 @@ async def process_pending_jobs(worker_id: str, max_jobs: int = 20) -> int:
     return processed
 
 
+async def run_recovery_sweep() -> dict[str, Any]:
+    """
+    Execute bounded, idempotent background recovery sweeps for:
+    1. Due/Stage-held DocuMind billing_queue items (and post-receipt onboarding resume)
+    2. Failed/Stage-3-held Google Contacts (and held one-time group invites)
+    3. Uncertain WhatsApp reconciliation + failed/Stage-4-held WhatsApp outbox retries
+    """
+    settings = get_settings()
+    summary: dict[str, Any] = {}
+    if settings.documind_production_ack_enabled or settings.documind_mode == "mock":
+        try:
+            summary["billing_queue"] = await retry_due_billing_items()
+        except Exception as exc:
+            logger.warning("Recovery sweep billing_queue error: %s", exc)
+            summary["billing_queue"] = {"error": str(exc)[:200]}
+
+    if settings.google_contacts_production_enabled or settings.geniecampus_payment_test_only:
+        try:
+            allowed = {x.strip() for x in (settings.geniecampus_payment_allowed_roll_nos or "").split(",") if x.strip()}
+            summary["google_contacts"] = await retry_failed_google_contacts(
+                test_only=bool(settings.geniecampus_payment_test_only),
+                allowed_rolls=allowed if settings.geniecampus_payment_test_only else None,
+            )
+        except Exception as exc:
+            logger.warning("Recovery sweep google_contacts error: %s", exc)
+            summary["google_contacts"] = {"error": str(exc)[:200]}
+
+    try:
+        summary["whatsapp_outbox"] = await reconcile_and_retry_whatsapp_outbox()
+    except Exception as exc:
+        logger.warning("Recovery sweep whatsapp_outbox error: %s", exc)
+        summary["whatsapp_outbox"] = {"error": str(exc)[:200]}
+    return summary
+
+
 async def run_poll_cycle(worker_id: str, interval_seconds: int) -> dict[str, Any]:
-    """Run one locked Railway payment-first poll cycle and update worker state."""
+    """Run one locked Railway payment-first poll cycle + durable recovery sweep and update worker state."""
     now = datetime.now(timezone.utc)
     next_at = now + timedelta(seconds=interval_seconds)
     update_worker_state(worker_id=worker_id, status="running", next_sync_at=next_at)
@@ -352,6 +391,7 @@ async def run_poll_cycle(worker_id: str, interval_seconds: int) -> dict[str, Any
             if lock_acquired:
                 try:
                     res = await sync_confirmed_payments()
+                    res["recovery_sweep"] = await run_recovery_sweep()
                 finally:
                     cur.execute("SELECT pg_advisory_unlock(%s)", (RAILWAY_POLL_ADVISORY_LOCK_ID,))
             else:

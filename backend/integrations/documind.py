@@ -68,6 +68,13 @@ class DocuMindClient:
         if not raw_doc_type:
             raw_doc_type = "PAYMENT_ACKNOWLEDGEMENT" if auto_event_id and not tx_ref else "FEE_RECEIPT"
 
+        is_synthetic = ia_number.upper().startswith((
+            "IA-TEST", "IA-DUMMY", "IA-PR-", "PYTEST", "IA-HIST-",
+            "IA-PDFTEST", "IA-NEWCUT", "IA-NOGRP", "IA-DEPLOY", "IA-SIM",
+            "IA-POSTCUT", "IA-NEWFILT", "IA-PROF", "IA-RETRY", "IA-STAGE",
+        ))
+        is_real_prod_student = (not is_synthetic) and (not bool(self.settings.test_mode))
+
         if mode == "billing_queue":
             return {
                 "mode": "billing_queue",
@@ -82,6 +89,11 @@ class DocuMindClient:
             }
 
         if mode == "mock":
+            if is_real_prod_student:
+                raise RuntimeError(
+                    "Stage 2 production DocuMind acknowledgements are disabled (DOCUMIND_MODE=mock); "
+                    "refusing to treat mock document as production document."
+                )
             short_ref = idemp_key[-4:] if len(idemp_key) >= 4 else idemp_key
             prefix = "DM-ACK" if raw_doc_type == "PAYMENT_ACKNOWLEDGEMENT" else "DM-TEST"
             receipt_no = f"{prefix}-{ia_number.replace('IA-', '')}-{short_ref}"
@@ -134,10 +146,9 @@ class DocuMindClient:
             "document_type": raw_doc_type,
             "mock_mode": True if mode == "remote_test" else bool(self.settings.documind_academy_mock_mode),
         }
-        is_synthetic = ia_number.startswith(("IA-TEST", "IA-DUMMY", "IA-PR-", "PYTEST", "IA-HIST-"))
         use_mock = True if (mode == "remote_test" or is_synthetic) else bool(self.settings.documind_academy_mock_mode)
         if not is_synthetic:
-            if use_mock and not bool(self.settings.documind_academy_mock_mode):
+            if is_real_prod_student and (use_mock or bool(self.settings.documind_academy_mock_mode)):
                 raise RuntimeError("Refusing to send real student data to mock DocuMind billing.")
             if mode == "live" and not bool(self.settings.documind_production_ack_enabled):
                 raise RuntimeError("Stage 2 production DocuMind acknowledgements are disabled (DOCUMIND_PRODUCTION_ACK_ENABLED=false).")
@@ -162,6 +173,10 @@ class DocuMindClient:
         data = resp.json()
         doc_id = data["document_id"]
         rec_no = data["invoice_number"]
+        if is_real_prod_student and (data.get("mock_mode") is True or str(rec_no or "").upper().startswith(("MOCK-", "DM-TEST-", "TEST-"))):
+            raise RuntimeError(
+                f"DocuMind returned mock/test document ({rec_no}) for real production student {ia_number}; refusing to accept as production document."
+            )
         proxy_pdf_url = f"/api/v1/receipts/documents/{doc_id}/pdf"
 
         return {

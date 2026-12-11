@@ -230,7 +230,7 @@ class GoogleContactsClient:
                     (norm_phone,),
                 )
                 existing = cur.fetchone()
-                if existing:
+                if existing and str(existing.get("sync_status") or "").startswith(("Saved", "Already Exists")):
                     if enquiry_id:
                         cur.execute(
                             "UPDATE enquiries SET contact_saved_status = 'Already Exists', contact_saved_at = NOW() WHERE id = %s",

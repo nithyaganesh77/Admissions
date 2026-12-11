@@ -840,6 +840,7 @@ async def sync_confirmed_payments(
 
     retried_contacts = await retry_failed_google_contacts(
         contacts_client=gc,
+        whatsapp_client=wa,
         test_only=test_only,
         allowed_rolls=allowed_rolls,
     )
@@ -860,32 +861,43 @@ async def sync_confirmed_payments(
 async def retry_failed_google_contacts(
     *,
     contacts_client: GoogleContactsClient | None = None,
+    whatsapp_client: WhatsAppClient | None = None,
     test_only: bool = True,
     allowed_rolls: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Automatically retry failed Google Contact syncs ONLY for eligible non-historical students (with retry limit & backoff)."""
+    """
+    Automatically retry failed OR Stage-3-held Google Contact syncs ONLY for eligible
+    non-historical post-cutover students (bounded retry limit = 5 with exponential backoff).
+    When a contact succeeds, automatically triggers any held one-time class_group_invitation.
+    """
     gc = contacts_client or GoogleContactsClient()
+    wa = whatsapp_client or WhatsAppClient()
     retried: list[dict[str, Any]] = []
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT s.ia_number, gc.phone, gc.contact_name, s.contact_retry_count
+                SELECT s.*, gc.phone AS sync_phone, gc.contact_name, gc.sync_status AS current_sync_status
                 FROM google_contacts_sync gc
                 JOIN students s
                   ON RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
                    = RIGHT(REGEXP_REPLACE(gc.phone, '[^0-9]', '', 'g'), 10)
-                WHERE gc.sync_status = 'Failed'
+                WHERE gc.sync_status IN ('Failed', 'Held (Stage 3 Pending)')
                   AND s.documind_receipt_no IS NOT NULL
                   AND s.demo_run_id IS NULL
-                  AND s.is_historical = FALSE
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
                   AND NOT EXISTS (
                       SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number
                   )
-                  AND s.contact_retry_count < 5
                   AND (
-                      s.contact_last_retry_at IS NULL
-                      OR s.contact_last_retry_at <= NOW() - (INTERVAL '1 minute' * POWER(2, LEAST(s.contact_retry_count, 4)))
+                      gc.sync_status = 'Held (Stage 3 Pending)'
+                      OR (
+                          s.contact_retry_count < 5
+                          AND (
+                              s.contact_last_retry_at IS NULL
+                              OR s.contact_last_retry_at <= NOW() - (INTERVAL '1 minute' * POWER(2, LEAST(s.contact_retry_count, 4)))
+                          )
+                      )
                   )
                 ORDER BY gc.synced_at ASC
                 LIMIT 10
@@ -901,16 +913,52 @@ async def retry_failed_google_contacts(
             continue
         if is_historical_student(ia_num):
             continue
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE students SET contact_retry_count = contact_retry_count + 1, contact_last_retry_at = NOW() WHERE ia_number = %s",
-                    (ia_num,),
-                )
+
+        is_stage_hold = row.get("current_sync_status") == "Held (Stage 3 Pending)"
+        if not is_stage_hold:
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE students SET contact_retry_count = contact_retry_count + 1, contact_last_retry_at = NOW() WHERE ia_number = %s",
+                        (ia_num,),
+                    )
         try:
-            res = await gc.sync_contact(name=row["contact_name"], raw_phone=row["phone"])
-            retried.append({"ia_number": ia_num, "status": res.get("status"), "resource_name": res.get("resource_name")})
+            res = await gc.sync_contact(name=row["contact_name"], raw_phone=row["sync_phone"])
+            c_status = str(res.get("status") or "Saved")
+            invite_status = None
+            if not c_status.startswith(("Failed", "Held", "Not Applicable")):
+                # Automatically complete any held one-time class_group_invitation after contact sync succeeds
+                _, _, invite_status = await _complete_post_receipt_onboarding_with_pdf(
+                    student_row=dict(row),
+                    subjects=row.get("subjects") or [],
+                    year_from=None,
+                    year_to=None,
+                    batch=row.get("academic_year"),
+                    is_first_payment=True,
+                    doc_id=None,
+                    receipt_no=None,
+                    event_ref=None,
+                    contacts_client=gc,
+                    whatsapp_client=wa,
+                )
+            retried.append({
+                "ia_number": ia_num,
+                "status": c_status,
+                "resource_name": res.get("resource_name"),
+                "whatsapp_invite_status": invite_status,
+            })
         except Exception as exc:
+            if is_stage_hold:
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE google_contacts_sync SET sync_status = 'Failed', synced_at = NOW() WHERE phone = %s",
+                            (row["sync_phone"],),
+                        )
+                        cur.execute(
+                            "UPDATE students SET contact_retry_count = contact_retry_count + 1, contact_last_retry_at = NOW() WHERE ia_number = %s",
+                            (ia_num,),
+                        )
             retried.append({"ia_number": ia_num, "status": "Failed", "error": str(exc)[:120]})
     return retried
 
@@ -1077,7 +1125,17 @@ async def _complete_post_receipt_onboarding_with_pdf(
     elif already_saved_contact:
         contact_status = "Skipped (Already Synced)"
     elif (not settings.geniecampus_payment_test_only) and (not settings.google_contacts_production_enabled) and (contacts_client is None):
-        contact_status = "Held (Stage 3 Approval Pending)"
+        contact_status = "Held (Stage 3 Pending)"
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                    VALUES (%s, %s, NULL, 'Held (Stage 3 Pending)', NOW())
+                    ON CONFLICT (phone) DO NOTHING
+                    """,
+                    (student_row["parent_phone"], contact_name),
+                )
     else:
         try:
             c_res = await gc.sync_contact(
@@ -1216,63 +1274,329 @@ async def _complete_post_receipt_onboarding(
 
 
 async def resume_post_receipt_onboarding(
-    transaction_ref: str,
+    transaction_ref: str | None = None,
     doc_id: str | None = None,
     receipt_no: str | None = None,
     *,
+    ia_number: str | None = None,
+    is_first_payment: bool | None = None,
+    documind_client: DocuMindClient | None = None,
     contacts_client: GoogleContactsClient | None = None,
     whatsapp_client: WhatsAppClient | None = None,
 ) -> dict[str, Any]:
     """
-    Automatically resume Google Contact saving and WhatsApp group invitation
-    after a failed receipt is recovered in billing_queue.
+    Automatically resume Google Contact saving, WhatsApp payment acknowledgement PDF delivery,
+    and one-time class group invitation after a failed or Stage-1-held receipt is recovered
+    in billing_queue. Uses current payments + students tables (no legacy payment_first_sync_seen).
     """
     with get_db_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT remote_payment_id, ia_number, contact_sync_status, is_first_payment,
-                       academic_year_from, academic_year_to, batch
-                FROM payment_first_sync_seen
-                WHERE transaction_ref = %s
-                LIMIT 1
-                """,
-                (transaction_ref,),
-            )
-            seen = cur.fetchone()
-            if not seen or seen.get("contact_sync_status") != "Held (Receipt Pending)":
-                return {"status": "not_held"}
-            if is_historical_student(seen["ia_number"]):
+            pay_row = None
+            if transaction_ref:
+                cur.execute(
+                    """
+                    SELECT ia_number, transaction_ref, amount, installment_no,
+                           documind_document_id, documind_receipt_no
+                    FROM payments
+                    WHERE transaction_ref = %s
+                    LIMIT 1
+                    """,
+                    (transaction_ref,),
+                )
+                pay_row = cur.fetchone()
+            if pay_row is None and ia_number:
+                cur.execute(
+                    """
+                    SELECT ia_number, transaction_ref, amount, installment_no,
+                           documind_document_id, documind_receipt_no
+                    FROM payments
+                    WHERE ia_number = %s
+                    ORDER BY installment_no DESC
+                    LIMIT 1
+                    """,
+                    (ia_number,),
+                )
+                pay_row = cur.fetchone()
+            resolved_ia = (pay_row["ia_number"] if pay_row else None) or ia_number
+            if not resolved_ia:
+                return {"status": "payment_not_found"}
+            if is_historical_student(resolved_ia):
                 return {"status": "blocked_historical_student"}
-            cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (seen["ia_number"],))
+            cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (resolved_ia,))
             student_row = cur.fetchone()
+
     if not student_row:
         return {"status": "student_not_found"}
 
-    contact_status, wa_status = await _complete_post_receipt_onboarding(
-        student_row=student_row,
+    resolved_doc_id = doc_id or (pay_row.get("documind_document_id") if pay_row else None) or student_row.get("documind_document_id")
+    resolved_receipt = receipt_no or (pay_row.get("documind_receipt_no") if pay_row else None) or student_row.get("documind_receipt_no")
+    if not (resolved_doc_id or resolved_receipt):
+        return {"status": "held_acknowledgement_pending"}
+
+    resolved_tx_ref = transaction_ref or (pay_row["transaction_ref"] if pay_row else None)
+    resolved_amt = float(pay_row["amount"]) if pay_row and pay_row.get("amount") is not None else float(student_row.get("paid_amount") or 0)
+    resolved_first = (
+        bool(is_first_payment)
+        if is_first_payment is not None
+        else (int(pay_row.get("installment_no") or 1) == 1 if pay_row else True)
+    )
+    balance_val = float(
+        student_row["balance_fee"]
+        if student_row.get("balance_fee") is not None
+        else max(float(student_row.get("agreed_fee") or 0) - float(student_row.get("paid_amount") or 0), 0.0)
+    )
+    due_str = (
+        student_row["next_due_date"].isoformat()
+        if hasattr(student_row.get("next_due_date"), "isoformat")
+        else (str(student_row["next_due_date"]) if student_row.get("next_due_date") else None)
+    )
+
+    contact_status, wa_pdf_status, wa_status = await _complete_post_receipt_onboarding_with_pdf(
+        student_row=dict(student_row),
         subjects=student_row.get("subjects") or [],
-        year_from=seen.get("academic_year_from"),
-        year_to=seen.get("academic_year_to"),
-        batch=seen.get("batch"),
-        is_first_payment=bool(seen.get("is_first_payment")),
+        year_from=None,
+        year_to=None,
+        batch=student_row.get("academic_year"),
+        is_first_payment=resolved_first,
+        doc_id=str(resolved_doc_id) if resolved_doc_id else None,
+        receipt_no=str(resolved_receipt) if resolved_receipt else None,
+        event_ref=str(resolved_tx_ref) if resolved_tx_ref else None,
+        payment_amount=resolved_amt,
+        balance_fee=balance_val,
+        next_due_date=due_str,
+        documind_client=documind_client,
         contacts_client=contacts_client,
         whatsapp_client=whatsapp_client,
     )
+    return {
+        "status": "resumed",
+        "ia_number": resolved_ia,
+        "contact_sync_status": contact_status,
+        "whatsapp_pdf_status": wa_pdf_status,
+        "whatsapp_invite_status": wa_status,
+    }
+
+
+MAX_WHATSAPP_RETRIES = 5
+
+
+async def reconcile_and_retry_whatsapp_outbox(
+    *,
+    documind_client: DocuMindClient | None = None,
+    whatsapp_client: WhatsAppClient | None = None,
+) -> dict[str, Any]:
+    """
+    1. Reconcile uncertain WhatsApp outcomes ('needs_reconciliation') against Meta webhook
+       events BEFORE retrying — never blindly re-send an unconfirmed timeout.
+    2. When outbound WhatsApp sending is enabled (or in mock mode), automatically retry:
+       - transient 'failed' outbox rows (bounded retry_count < 5 with exponential backoff)
+       - 'skipped_send_disabled' rows held during staged activation before WHATSAPP_SEND_ENABLED=true.
+    Strictly preserves historical student exclusion, verified consent, and one-time group invite rules.
+    """
+    settings = get_settings()
+    dm = documind_client or DocuMindClient()
+    wa = whatsapp_client or WhatsAppClient()
+
+    reconciled_count = 0
+    still_uncertain = 0
+    retried_results: list[dict[str, Any]] = []
+
+    # Phase 1: Reconcile uncertain timeout rows against persisted Meta webhook events
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                UPDATE payment_first_sync_seen
-                SET documind_document_id = COALESCE(%s, documind_document_id),
-                    documind_receipt_no = COALESCE(%s, documind_receipt_no),
-                    contact_sync_status = %s,
-                    whatsapp_invite_status = %s
-                WHERE remote_payment_id = %s
-                """,
-                (doc_id, receipt_no, contact_status, wa_status, seen["remote_payment_id"]),
+                SELECT id, wamid, ia_number, template_name
+                FROM whatsapp_outbox
+                WHERE status = 'needs_reconciliation'
+                  AND COALESCE(provider, 'meta_cloud') = 'meta_cloud'
+                ORDER BY updated_at ASC
+                LIMIT 25
+                """
             )
-    return {"status": "resumed", "contact_sync_status": contact_status, "whatsapp_invite_status": wa_status}
+            uncertain_rows = cur.fetchall()
+            for urow in uncertain_rows:
+                wamid = urow.get("wamid")
+                if wamid:
+                    cur.execute(
+                        """
+                        SELECT status FROM whatsapp_webhook_events
+                        WHERE wamid = %s AND status IN ('sent', 'delivered', 'read', 'failed')
+                        ORDER BY CASE status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 ELSE 1 END DESC,
+                                 received_at DESC
+                        LIMIT 1
+                        """,
+                        (wamid,),
+                    )
+                    ev = cur.fetchone()
+                    if ev:
+                        mapped = {"sent": "api_accepted", "delivered": "delivered", "read": "read", "failed": "failed"}.get(ev["status"], ev["status"])
+                        cur.execute(
+                            "UPDATE whatsapp_outbox SET status = %s, last_error = NULL, next_retry_at = NULL, updated_at = NOW() WHERE id = %s",
+                            (mapped, urow["id"]),
+                        )
+                        reconciled_count += 1
+                        continue
+                still_uncertain += 1
+
+    # Phase 2: Retry transient failed rows & Stage-4-held 'skipped_send_disabled' rows ONLY when enabled
+    if not (settings.whatsapp_send_enabled or settings.whatsapp_mode == "mock"):
+        return {
+            "reconciled": reconciled_count,
+            "still_needs_reconciliation": still_uncertain,
+            "retried": 0,
+            "results": [],
+        }
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT wo.id, wo.idempotency_key, wo.ia_number, wo.template_name, wo.body_params,
+                       wo.document_id, wo.status, wo.retry_count,
+                       s.parent_phone, s.whatsapp_consent, s.student_name, s.parent_name,
+                       s.agreed_fee, s.paid_amount, s.balance_fee, s.documind_receipt_no
+                FROM whatsapp_outbox wo
+                JOIN students s ON s.ia_number = wo.ia_number
+                WHERE COALESCE(wo.provider, 'meta_cloud') = 'meta_cloud'
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = wo.ia_number)
+                  AND (
+                      wo.status = 'skipped_send_disabled'
+                      OR (
+                          wo.status = 'failed'
+                          AND wo.retry_count < %s
+                          AND (wo.next_retry_at IS NULL OR wo.next_retry_at <= NOW())
+                      )
+                  )
+                ORDER BY wo.created_at ASC
+                LIMIT 20
+                """,
+                (MAX_WHATSAPP_RETRIES,),
+            )
+            due_rows = cur.fetchall()
+
+    for row in due_rows:
+        ia_num = row["ia_number"]
+        if is_historical_student(ia_num):
+            continue
+        effective_consent = _resolve_effective_whatsapp_consent(row["parent_phone"], row.get("whatsapp_consent"))
+        if not effective_consent:
+            continue
+
+        tpl_name = str(row["template_name"])
+        idem_key = str(row["idempotency_key"])
+        raw_params = row.get("body_params") or []
+        body_params = list(raw_params) if isinstance(raw_params, list) else []
+
+        # Guard one-time class_group_invitation against duplicates via whatsapp_group_invite_log
+        group_key = None
+        if tpl_name == "class_group_invitation":
+            if idem_key.startswith(f"wa-grp:{ia_num}:"):
+                group_key = idem_key[len(f"wa-grp:{ia_num}:"):]
+            if group_key:
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
+                            (ia_num, group_key),
+                        )
+                        if cur.fetchone():
+                            cur.execute(
+                                "UPDATE whatsapp_outbox SET status = 'duplicate_prevented', next_retry_at = NULL, updated_at = NOW() WHERE id = %s",
+                                (row["id"],),
+                            )
+                            retried_results.append({"outbox_id": str(row["id"]), "ia_number": ia_num, "status": "duplicate_prevented"})
+                            continue
+
+        pdf_bytes = None
+        doc_filename = None
+        if tpl_name == "payment_acknowledgement":
+            ack_ref = (body_params[1] if len(body_params) > 1 else None) or row.get("documind_receipt_no") or idem_key
+            doc_filename = f"{ack_ref}.pdf"
+            try:
+                pdf_bytes = await dm.download_document_pdf(
+                    str(row.get("document_id") or ack_ref),
+                    fallback_student={
+                        "receipt_no": ack_ref,
+                        "ia_number": ia_num,
+                        "student_name": row["student_name"],
+                        "parent_name": row["parent_name"],
+                        "agreed_fee": float(row.get("agreed_fee") or 0),
+                        "amount_paid": float(row.get("paid_amount") or 0),
+                        "balance_fee": float(row.get("balance_fee") or 0),
+                        "payment_date": _format_observed_detection_ist(),
+                    },
+                )
+            except Exception as pdf_exc:
+                next_cnt = int(row.get("retry_count") or 0) + 1
+                new_st = "failed_permanent" if next_cnt >= MAX_WHATSAPP_RETRIES else "failed"
+                backoff = None if new_st == "failed_permanent" else datetime.now(timezone.utc) + timedelta(minutes=min(60, 5 * (2 ** max(0, next_cnt - 1))))
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE whatsapp_outbox SET status = %s, retry_count = %s, last_error = %s, next_retry_at = %s, updated_at = NOW() WHERE id = %s",
+                            (new_st, next_cnt, f"PDF download retry failed: {str(pdf_exc)[:300]}", backoff, row["id"]),
+                        )
+                retried_results.append({"outbox_id": str(row["id"]), "ia_number": ia_num, "status": new_st})
+                continue
+
+        wa_resp = await wa.send_template_message(
+            to_phone=row["parent_phone"],
+            template_name=tpl_name,
+            body_params=body_params,
+            consent_granted=effective_consent,
+            document_bytes=pdf_bytes,
+            document_filename=doc_filename,
+            document_id=str(row["document_id"]) if row.get("document_id") else None,
+            ia_number=ia_num,
+            idempotency_key=idem_key,
+        )
+        res_status = str(wa_resp.get("status") or "failed")
+        if res_status == "failed":
+            next_cnt = int(row.get("retry_count") or 0) + 1
+            if next_cnt >= MAX_WHATSAPP_RETRIES:
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE whatsapp_outbox SET status = 'failed_permanent', next_retry_at = NULL, updated_at = NOW() WHERE id = %s",
+                            (row["id"],),
+                        )
+                res_status = "failed_permanent"
+            else:
+                backoff = datetime.now(timezone.utc) + timedelta(minutes=min(60, 5 * (2 ** max(0, next_cnt - 1))))
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE whatsapp_outbox SET next_retry_at = %s, updated_at = NOW() WHERE id = %s",
+                            (backoff, row["id"]),
+                        )
+        elif tpl_name == "class_group_invitation" and group_key and res_status in ("sent", "mock_sent", "api_accepted"):
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, wamid)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (ia_number, group_key) DO NOTHING
+                        """,
+                        (ia_num, group_key, res_status, wa_resp.get("message_id")),
+                    )
+
+        retried_results.append({
+            "outbox_id": str(row["id"]),
+            "ia_number": ia_num,
+            "template_name": tpl_name,
+            "status": res_status,
+            "message_id": wa_resp.get("message_id"),
+        })
+
+    return {
+        "reconciled": reconciled_count,
+        "still_needs_reconciliation": still_uncertain,
+        "retried": len(retried_results),
+        "results": retried_results,
+    }
 
 
 async def dispatch_pending_whatsapp_after_consent(
