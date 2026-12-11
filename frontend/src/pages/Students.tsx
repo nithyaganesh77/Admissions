@@ -223,13 +223,13 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
         <select
           value={consentStatus}
           onChange={(e) => setConsentStatus(e.target.value)}
-          aria-label="Filter by WhatsApp consent"
+          aria-label="Filter by WhatsApp permission"
           className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
         >
-          <option value="All">All Consent Status</option>
-          <option value="pending">Pending Consent</option>
-          <option value="granted">Consent Granted</option>
-          <option value="opted_out">Opted Out</option>
+          <option value="All">All WhatsApp Status</option>
+          <option value="granted">Policy Authorized</option>
+          <option value="pending">Held (Policy / Phone)</option>
+          <option value="opted_out">Declined / Opted Out</option>
         </select>
 
         <div className="flex gap-2">
@@ -373,11 +373,11 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                           </span>
                         ) : s.whatsapp_consent ? (
                           <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
-                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Eligible'}
+                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Authorized'}
                           </span>
                         ) : (
                           <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-medium">
-                            Awaiting Consent Eligibility
+                            Held: Check Policy / Phone
                           </span>
                         )}
                         {s.whatsapp_group_invite_status === 'pending_group_configuration' ? (

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -24,15 +24,12 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [consentGranted, setConsentGranted] = useState(true);
-  const [consentDate, setConsentDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [consentSource, setConsentSource] = useState('Written Admission Form');
-  const [savingConsent, setSavingConsent] = useState(false);
+  const [optOutReason, setOptOutReason] = useState('Parent declined or withdrew WhatsApp permission');
+  const [savingOptOut, setSavingOptOut] = useState(false);
   const [consentMsg, setConsentMsg] = useState<string | null>(null);
   const [archiveModal, setArchiveModal] = useState<'remove' | 'restore' | null>(null);
   const [archiveReason, setArchiveReason] = useState('Removed by administrator');
   const [archiveBusy, setArchiveBusy] = useState(false);
-  const formInitializedForIaRef = useRef<string | null>(null);
 
   const loadStudent = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -40,20 +37,6 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
     try {
       const res = await apiFetch(`/students/${encodeURIComponent(iaNumber)}`, user.token);
       setData(res);
-      if (!silent || formInitializedForIaRef.current !== iaNumber) {
-        formInitializedForIaRef.current = iaNumber;
-        if (res?.whatsapp_consent_record) {
-          setConsentGranted(Boolean(res.whatsapp_consent_record.consent_granted && !res.whatsapp_consent_record.opt_out));
-          if (res.whatsapp_consent_record.consent_source) {
-            setConsentSource(res.whatsapp_consent_record.consent_source);
-          }
-          if (res.whatsapp_consent_record.consent_timestamp) {
-            setConsentDate(String(res.whatsapp_consent_record.consent_timestamp).slice(0, 10));
-          }
-        } else {
-          setConsentGranted(Boolean(res?.student?.whatsapp_consent));
-        }
-      }
       setError(null);
     } catch (err: any) {
       if (!silent) {
@@ -65,35 +48,29 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   };
 
   useEffect(() => {
-    formInitializedForIaRef.current = null;
     loadStudent(false);
   }, [iaNumber, user.token]);
 
   useAutoRefresh(() => loadStudent(true), 15000, Boolean(user?.token && iaNumber));
 
-  const handleSaveConsent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!consentDate || !consentSource.trim()) {
-      setConsentMsg('Consent date and source are required.');
-      return;
-    }
-    setSavingConsent(true);
+  const handleMarkOptOut = async () => {
+    setSavingOptOut(true);
     setConsentMsg(null);
     try {
       await apiFetch(`/students/${encodeURIComponent(iaNumber)}/whatsapp-consent`, user.token, {
         method: 'POST',
         body: JSON.stringify({
-          consent_granted: consentGranted,
-          consent_date: consentDate,
-          consent_source: consentSource.trim(),
+          consent_granted: false,
+          consent_date: new Date().toISOString().slice(0, 10),
+          consent_source: (optOutReason || 'admin_permission_withdrawn').trim(),
         }),
       });
-      setConsentMsg('WhatsApp consent recorded.');
-      await loadStudent();
+      setConsentMsg('WhatsApp opt-out / declined permission recorded. Outbound messages stopped.');
+      await loadStudent(false);
     } catch (err: any) {
-      setConsentMsg(err?.message || 'Failed to record WhatsApp consent.');
+      setConsentMsg(err?.message || 'Failed to record WhatsApp opt-out.');
     } finally {
-      setSavingConsent(false);
+      setSavingOptOut(false);
     }
   };
 
@@ -147,6 +124,7 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const waOutbox = data.whatsapp_outbox || [];
   const waGroupInvite = data.whatsapp_group_invite;
   const waConsentRec = data.whatsapp_consent_record;
+  const waAuth = data.whatsapp_authorization;
   const feeVerification = data.fee_verification || [];
   const batchGroup = data.batch_group;
 
@@ -380,22 +358,22 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
               <MessageSquare className="h-4 w-4 text-emerald-600" />
-              WhatsApp Consent & Delivery
+              WhatsApp Permission & Delivery
             </div>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                waConsentRec?.opt_out
+                waConsentRec?.opt_out || waAuth?.opt_out
                   ? 'bg-rose-50 text-rose-700'
-                  : s.whatsapp_consent || waConsentRec?.consent_granted
+                  : waAuth?.eligible || s.whatsapp_consent
                   ? 'bg-emerald-50 text-emerald-700'
                   : 'bg-amber-50 text-amber-800'
               }`}
             >
-              {waConsentRec?.opt_out
-                ? 'Opted Out'
-                : s.whatsapp_consent || waConsentRec?.consent_granted
-                ? 'Consent Granted'
-                : 'Consent Not Granted'}
+              {waConsentRec?.opt_out || waAuth?.opt_out
+                ? 'Opted Out / Declined'
+                : waAuth?.eligible || s.whatsapp_consent
+                ? 'Policy Authorized'
+                : 'Held (Policy / Exception)'}
             </span>
           </div>
           <div className="text-xs text-slate-800 font-medium">
@@ -414,58 +392,45 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
               </div>
             )}
           </div>
-          {waConsentRec && (
-            <div className="text-[11px] text-slate-500">
-              Source: {waConsentRec.consent_source || 'N/A'}
-              {waConsentRec.consent_timestamp ? ` · ${formatDateIN(waConsentRec.consent_timestamp)}` : ''}
+          <div className="text-[11px] text-slate-500 space-y-0.5">
+            <div>
+              Authorization Source:{' '}
+              <span className="font-mono text-slate-700">
+                {waAuth?.source || s.whatsapp_auth_source || waConsentRec?.consent_source || 'N/A'}
+              </span>
             </div>
-          )}
-          {user.role === 'admin' && !s.is_historical_student && !s.is_archived && (
-            <form onSubmit={handleSaveConsent} className="pt-2 mt-2 border-t border-slate-100 space-y-2">
+            {(waAuth?.reason || s.whatsapp_auth_reason) && (
+              <div>{waAuth?.reason || s.whatsapp_auth_reason}</div>
+            )}
+            {waConsentRec?.consent_timestamp && (
+              <div>Exception recorded: {formatDateIN(waConsentRec.consent_timestamp)}</div>
+            )}
+          </div>
+          {user.role === 'admin' && !s.is_historical_student && !s.is_archived && !(waConsentRec?.opt_out || waAuth?.opt_out) && (
+            <div className="pt-2 mt-2 border-t border-slate-100 space-y-2">
               <div className="text-[11px] font-semibold text-slate-700">
-                Permission Exception / Opt-Out Control (Admin)
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <select
-                  value={consentGranted ? 'granted' : 'revoked'}
-                  onChange={(e) => setConsentGranted(e.target.value === 'granted')}
-                  aria-label="WhatsApp permission exception"
-                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="revoked">Declined / Withdraw Permission (Opt-Out)</option>
-                  <option value="granted">Documented Permission Eligible (Override)</option>
-                </select>
-                <input
-                  type="date"
-                  required
-                  value={consentDate}
-                  onChange={(e) => setConsentDate(e.target.value)}
-                  aria-label="Exception date"
-                  className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                />
+                Exception: Withdraw / Decline Permission (Admin)
               </div>
               <div className="flex gap-2">
                 <input
                   type="text"
-                  required
-                  value={consentSource}
-                  onChange={(e) => setConsentSource(e.target.value)}
-                  placeholder="Exception / admission record reason"
-                  aria-label="Exception reason"
+                  value={optOutReason}
+                  onChange={(e) => setOptOutReason(e.target.value)}
+                  placeholder="Withdrawal reason"
+                  aria-label="Permission withdrawal reason"
                   className="flex-1 min-w-0 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                 />
                 <button
-                  type="submit"
-                  disabled={savingConsent}
-                  className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold shrink-0 ${
-                    consentGranted ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-rose-600 hover:bg-rose-700'
-                  }`}
+                  type="button"
+                  onClick={handleMarkOptOut}
+                  disabled={savingOptOut}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0"
                 >
-                  {savingConsent ? 'Saving...' : consentGranted ? 'Apply Exception' : 'Mark Opted Out'}
+                  {savingOptOut ? 'Saving...' : 'Mark Opted Out'}
                 </button>
               </div>
-              {consentMsg && <div className="text-[11px] text-indigo-700">{consentMsg}</div>}
-            </form>
+              {consentMsg && <div className="text-[11px] text-rose-700">{consentMsg}</div>}
+            </div>
           )}
         </div>
       </div>

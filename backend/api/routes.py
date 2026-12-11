@@ -1104,10 +1104,42 @@ async def receive_whatsapp_webhook(
                             cur.execute(
                                 """
                                 UPDATE students
-                                SET whatsapp_consent = FALSE, updated_at = NOW()
+                                SET whatsapp_consent = FALSE,
+                                    whatsapp_auth_source = 'whatsapp_inbound_stop',
+                                    whatsapp_auth_reason = 'Parent sent WhatsApp STOP / opt-out keyword',
+                                    updated_at = NOW()
                                 WHERE RIGHT(REGEXP_REPLACE(COALESCE(parent_phone, ''), '[^0-9]', '', 'g'), 10)
                                     = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
                                   AND COALESCE(is_historical, FALSE) = FALSE
+                                """,
+                                (norm_phone,),
+                            )
+                            cur.execute(
+                                """
+                                UPDATE whatsapp_outbox wo
+                                SET status = 'skipped_opted_out',
+                                    authorization_source = 'whatsapp_inbound_stop',
+                                    authorization_reason = 'Parent sent WhatsApp STOP / opt-out keyword',
+                                    next_retry_at = NULL,
+                                    updated_at = NOW()
+                                FROM students s
+                                WHERE wo.ia_number = s.ia_number
+                                  AND RIGHT(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g'), 10)
+                                      = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                                  AND wo.status NOT IN ('sent', 'mock_sent', 'api_accepted', 'delivered', 'read', 'duplicate_prevented', 'cancelled_student_removed')
+                                """,
+                                (norm_phone,),
+                            )
+                            cur.execute(
+                                """
+                                UPDATE whatsapp_group_invite_log inv
+                                SET status = 'cancelled_permission_declined',
+                                    reason = 'Parent sent WhatsApp STOP / opt-out keyword'
+                                FROM students s
+                                WHERE inv.ia_number = s.ia_number
+                                  AND RIGHT(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g'), 10)
+                                      = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                                  AND inv.status NOT IN ('sent', 'mock_sent', 'api_accepted', 'cancelled_student_removed')
                                 """,
                                 (norm_phone,),
                             )

@@ -702,9 +702,11 @@ async def sync_confirmed_payments(
 
             if existing_student is None:
                 raw_parent_phone = str(s_phone or s_sec or "").strip()
-                prerecorded_consent = False
-                if raw_parent_phone:
-                    prerecorded_consent = _resolve_effective_whatsapp_consent(raw_parent_phone, False)
+                auth = resolve_whatsapp_authorization(
+                    ia_number=r_no,
+                    parent_phone=raw_parent_phone,
+                    student_consent=False,
+                )
 
                 adm_res = confirm_admission_and_first_payment(
                     {
@@ -725,7 +727,7 @@ async def sync_confirmed_payments(
                         "payment_method": "Cumulative Fee Sync",
                         "admission_status": "Converted",
                         "payment_verified": True,
-                        "whatsapp_consent": prerecorded_consent,
+                        "whatsapp_consent": auth["eligible"],
                     }
                 )
                 student_row = adm_res["student"]
@@ -733,12 +735,41 @@ async def sync_confirmed_payments(
                 with get_db_conn() as conn:
                     with conn.cursor() as cur:
                         if acad_year:
-                            cur.execute("UPDATE students SET academic_year = %s WHERE ia_number = %s", (acad_year, r_no))
+                            cur.execute(
+                                """
+                                UPDATE students
+                                SET academic_year = %s,
+                                    whatsapp_auth_source = %s,
+                                    whatsapp_auth_reason = %s
+                                WHERE ia_number = %s
+                                RETURNING *
+                                """,
+                                (acad_year, auth["source"], auth["reason"], r_no),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE students
+                                SET whatsapp_auth_source = %s,
+                                    whatsapp_auth_reason = %s
+                                WHERE ia_number = %s
+                                RETURNING *
+                                """,
+                                (auth["source"], auth["reason"], r_no),
+                            )
+                        updated_stu = cur.fetchone()
+                        if updated_stu:
+                            student_row = updated_stu
                         cur.execute(
                             "UPDATE payments SET notes = %s WHERE transaction_ref = %s",
                             ("Payment Acknowledgement (Cumulative Fee Sync)", event_ref),
                         )
             else:
+                auth = resolve_whatsapp_authorization(
+                    ia_number=r_no,
+                    parent_phone=existing_student["parent_phone"],
+                    student_consent=existing_student.get("whatsapp_consent"),
+                )
                 new_bal = max(agreed_fee_val - float(curr_paid), 0.0)
                 new_pstat = "Paid" if new_bal <= 0 else "Partial"
                 with get_db_conn() as conn:
@@ -769,12 +800,25 @@ async def sync_confirmed_payments(
                                 payment_status = %s,
                                 next_due_date = %s,
                                 academic_year = COALESCE(%s, academic_year),
+                                whatsapp_consent = %s,
+                                whatsapp_auth_source = %s,
+                                whatsapp_auth_reason = %s,
                                 onboarding_status = 'Completed',
                                 updated_at = NOW()
                             WHERE ia_number = %s
                             RETURNING *
                             """,
-                            (agreed_fee_val, float(curr_paid), new_pstat, None if new_bal <= 0 else next_due_str, acad_year, r_no),
+                            (
+                                agreed_fee_val,
+                                float(curr_paid),
+                                new_pstat,
+                                None if new_bal <= 0 else next_due_str,
+                                acad_year,
+                                auth["eligible"],
+                                auth["source"],
+                                auth["reason"],
+                                r_no,
+                            ),
                         )
                         student_row = cur.fetchone()
                 idempotent_pay = False
@@ -1097,25 +1141,158 @@ async def retry_failed_google_contacts(
     return retried
 
 
-def _resolve_effective_whatsapp_consent(parent_phone: str, student_consent: Any) -> bool:
+def get_whatsapp_consent_policy() -> dict[str, Any]:
+    """Return the persistent administrator-approved admission WhatsApp consent policy (without fabricating student records)."""
+    try:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT in_person_policy_enabled, policy_mode, approved_by, approved_at, policy_note, updated_at
+                    FROM whatsapp_consent_policy
+                    WHERE id = 1
+                    LIMIT 1
+                    """
+                )
+                row = cur.fetchone()
+        if row:
+            return dict(row)
+    except Exception:
+        pass
+    return {
+        "in_person_policy_enabled": False,
+        "policy_mode": "explicit_record_only",
+        "approved_by": None,
+        "approved_at": None,
+        "policy_note": "Explicit per-student or opt-in consent required unless admin approves documented in-person admission procedure",
+        "updated_at": None,
+    }
+
+
+def resolve_whatsapp_authorization(
+    *,
+    ia_number: str | None = None,
+    parent_phone: str | None = None,
+    student_consent: Any = False,
+    allow_policy: bool = True,
+) -> dict[str, Any]:
+    """
+    Determine authoritative WhatsApp permission and record the exact authorization source
+    without fabricating per-student consent rows in whatsapp_consent_records.
+    Priority order:
+      1. Historical baseline / archived exclusion (fail closed)
+      2. Valid parent WhatsApp number check (fail closed if missing/invalid)
+      3. Opt-out / parent declined record check (whatsapp_consent_records.opt_out ALWAYS blocks)
+      4. Explicit per-phone consent record check
+      5. Administrator-approved in-person admission SOP policy check
+      6. Explicit student_consent fallback (non-fabricated)
+      7. Otherwise hold safely and report exact reason
+    """
+    if ia_number and is_historical_student(ia_number):
+        return {
+            "eligible": False,
+            "source": "blocked_historical",
+            "reason": "Blocked by historical student exclusion baseline",
+            "opt_out": False,
+        }
+    if ia_number and is_student_archived(ia_number):
+        return {
+            "eligible": False,
+            "source": "blocked_archived",
+            "reason": "Student record is archived",
+            "opt_out": False,
+        }
+
+    raw_phone = str(parent_phone or "").strip()
+    try:
+        norm_phone = normalize_indian_phone(raw_phone)
+    except ValueError:
+        return {
+            "eligible": False,
+            "source": "held_invalid_phone",
+            "reason": "Parent WhatsApp phone number is missing or invalid",
+            "opt_out": False,
+        }
+
+    if is_historical_phone(norm_phone):
+        return {
+            "eligible": False,
+            "source": "blocked_historical_phone",
+            "reason": "Parent phone belongs to a historical baseline student",
+            "opt_out": False,
+        }
+
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT consent_granted, opt_out
+                SELECT consent_granted, opt_out, consent_source
                 FROM whatsapp_consent_records
                 WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
                     = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
                 LIMIT 1
                 """,
-                (parent_phone,),
+                (norm_phone,),
             )
             consent_rec = cur.fetchone()
+
     if consent_rec and consent_rec.get("opt_out"):
-        return False
-    if consent_rec is not None:
-        return bool(consent_rec.get("consent_granted")) or bool(student_consent)
-    return bool(student_consent)
+        src = str(consent_rec.get("consent_source") or "parent_opted_out")
+        reason = (
+            "Parent sent WhatsApp STOP / opt-out keyword"
+            if src == "whatsapp_inbound_stop"
+            else f"Parent declined permission or withdrew consent ({src})"
+        )
+        return {
+            "eligible": False,
+            "source": src,
+            "reason": reason,
+            "opt_out": True,
+        }
+
+    if consent_rec and consent_rec.get("consent_granted"):
+        src = str(consent_rec.get("consent_source") or "explicit_consent_record")
+        return {
+            "eligible": True,
+            "source": src,
+            "reason": f"Explicit parent consent record verified ({src})",
+            "opt_out": False,
+        }
+
+    if allow_policy:
+        policy = get_whatsapp_consent_policy()
+        if policy.get("in_person_policy_enabled") and policy.get("approved_by"):
+            note = str(policy.get("policy_note") or "In-person parent permission collected prior to first payment entry").strip()
+            return {
+                "eligible": True,
+                "source": "admission_policy_in_person_sop",
+                "reason": f"Authorized via admin-approved in-person admission policy (approved by {policy['approved_by']}: {note})",
+                "opt_out": False,
+            }
+
+    if bool(student_consent):
+        return {
+            "eligible": True,
+            "source": "explicit_student_record",
+            "reason": "Explicit permission recorded on student admission",
+            "opt_out": False,
+        }
+
+    return {
+        "eligible": False,
+        "source": "held_no_authoritative_consent",
+        "reason": "Held: Admin-approved in-person admission policy is not enabled and no individual consent record exists",
+        "opt_out": False,
+    }
+
+
+def _resolve_effective_whatsapp_consent(parent_phone: str, student_consent: Any) -> bool:
+    return bool(
+        resolve_whatsapp_authorization(
+            parent_phone=parent_phone,
+            student_consent=student_consent,
+        )["eligible"]
+    )
 
 
 async def _deliver_whatsapp_payment_acknowledgement(
@@ -1137,10 +1314,12 @@ async def _deliver_whatsapp_payment_acknowledgement(
 
     dm = documind_client or DocuMindClient()
     wa = whatsapp_client or WhatsAppClient()
-    effective_consent = _resolve_effective_whatsapp_consent(
-        student_row["parent_phone"],
-        student_row.get("whatsapp_consent"),
+    auth = resolve_whatsapp_authorization(
+        ia_number=student_row.get("ia_number"),
+        parent_phone=student_row.get("parent_phone"),
+        student_consent=student_row.get("whatsapp_consent"),
     )
+    effective_consent = auth["eligible"]
 
     try:
         if hasattr(dm, "download_document_pdf"):
@@ -1202,6 +1381,8 @@ async def _deliver_whatsapp_payment_acknowledgement(
         document_id=str(doc_id) if doc_id else None,
         ia_number=student_row["ia_number"],
         idempotency_key=f"wa-ack:{student_row['ia_number']}:{event_ref}",
+        authorization_source=auth["source"],
+        authorization_reason=auth["reason"],
     )
     return str(wa_resp.get("status") or "skipped")
 
@@ -1350,10 +1531,12 @@ async def _complete_post_receipt_onboarding_with_pdf(
                         subjects=subjects,
                         batch=resolved_batch,
                     )
-            effective_consent = _resolve_effective_whatsapp_consent(
-                student_row["parent_phone"],
-                student_row.get("whatsapp_consent"),
+            auth = resolve_whatsapp_authorization(
+                ia_number=student_row.get("ia_number"),
+                parent_phone=student_row.get("parent_phone"),
+                student_consent=student_row.get("whatsapp_consent"),
             )
+            effective_consent = auth["eligible"]
 
             if already_invited:
                 wa_status = "skipped_already_invited"
@@ -1387,6 +1570,8 @@ async def _complete_post_receipt_onboarding_with_pdf(
                     consent_granted=effective_consent,
                     ia_number=student_row["ia_number"],
                     idempotency_key=f"wa-grp:{student_row['ia_number']}:{group_key}",
+                    authorization_source=auth["source"],
+                    authorization_reason=auth["reason"],
                 )
                 wa_status = str(wa_resp.get("status") or "skipped")
                 with get_db_conn() as conn:
@@ -1638,6 +1823,12 @@ async def reconcile_and_retry_whatsapp_outbox(
                       OR (
                           wo.status = 'skipped_no_authoritative_consent'
                           AND s.demo_run_id IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM whatsapp_consent_records wcr_opt
+                              WHERE RIGHT(REGEXP_REPLACE(wcr_opt.phone, '[^0-9]', '', 'g'), 10)
+                                  = RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                                AND COALESCE(wcr_opt.opt_out, FALSE) = TRUE
+                          )
                           AND (
                               COALESCE(s.whatsapp_consent, FALSE) = TRUE
                               OR EXISTS (
@@ -1646,6 +1837,12 @@ async def reconcile_and_retry_whatsapp_outbox(
                                       = RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
                                     AND wcr.consent_granted = TRUE
                                     AND COALESCE(wcr.opt_out, FALSE) = FALSE
+                              )
+                              OR EXISTS (
+                                  SELECT 1 FROM whatsapp_consent_policy p
+                                  WHERE p.id = 1
+                                    AND p.in_person_policy_enabled = TRUE
+                                    AND p.approved_by IS NOT NULL
                               )
                           )
                       )
@@ -1663,9 +1860,46 @@ async def reconcile_and_retry_whatsapp_outbox(
             continue
         if is_student_archived(ia_num):
             continue
-        effective_consent = _resolve_effective_whatsapp_consent(row["parent_phone"], row.get("whatsapp_consent"))
+        auth = resolve_whatsapp_authorization(
+            ia_number=ia_num,
+            parent_phone=row["parent_phone"],
+            student_consent=row.get("whatsapp_consent"),
+        )
+        effective_consent = auth["eligible"]
         if not effective_consent:
+            if auth["opt_out"]:
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE whatsapp_outbox
+                            SET status = 'skipped_opted_out',
+                                authorization_source = %s,
+                                authorization_reason = %s,
+                                last_error = %s,
+                                next_retry_at = NULL,
+                                updated_at = NOW()
+                            WHERE id = %s
+                            """,
+                            (auth["source"], auth["reason"], auth["reason"][:400], row["id"]),
+                        )
             continue
+
+        if auth["source"] == "admission_policy_in_person_sop":
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE students
+                        SET whatsapp_consent = TRUE,
+                            whatsapp_auth_source = %s,
+                            whatsapp_auth_reason = %s,
+                            updated_at = NOW()
+                        WHERE ia_number = %s
+                          AND (COALESCE(whatsapp_consent, FALSE) = FALSE OR whatsapp_auth_source IS DISTINCT FROM %s)
+                        """,
+                        (auth["source"], auth["reason"], ia_num, auth["source"]),
+                    )
 
         tpl_name = str(row["template_name"])
         idem_key = str(row["idempotency_key"])
@@ -1734,6 +1968,8 @@ async def reconcile_and_retry_whatsapp_outbox(
             document_id=str(row["document_id"]) if row.get("document_id") else None,
             ia_number=ia_num,
             idempotency_key=idem_key,
+            authorization_source=auth["source"],
+            authorization_reason=auth["reason"],
         )
         res_status = str(wa_resp.get("status") or "failed")
         if res_status == "failed":
@@ -1832,12 +2068,14 @@ async def dispatch_pending_whatsapp_after_consent(
             return {"status": "no_confirmed_payment_yet"}
         return {"status": "held_acknowledgement_pending"}
 
-    effective_consent = _resolve_effective_whatsapp_consent(
-        student_row["parent_phone"],
-        student_row.get("whatsapp_consent"),
+    auth = resolve_whatsapp_authorization(
+        ia_number=ia_number,
+        parent_phone=student_row["parent_phone"],
+        student_consent=student_row.get("whatsapp_consent"),
     )
+    effective_consent = auth["eligible"]
     if not effective_consent:
-        return {"status": "skipped_no_authoritative_consent"}
+        return {"status": "skipped_opted_out" if auth["opt_out"] else "skipped_no_authoritative_consent", "authorization_source": auth["source"], "authorization_reason": auth["reason"]}
 
     due_str = (
         student_row["next_due_date"].isoformat()
@@ -1973,9 +2211,14 @@ async def process_pending_group_invitations(
             results.append({"ia_number": ia_num, "status": "held_contact_pending"})
             continue
 
-        effective_consent = _resolve_effective_whatsapp_consent(row["parent_phone"], row.get("whatsapp_consent"))
+        auth = resolve_whatsapp_authorization(
+            ia_number=ia_num,
+            parent_phone=row["parent_phone"],
+            student_consent=row.get("whatsapp_consent"),
+        )
+        effective_consent = auth["eligible"]
         if not effective_consent:
-            results.append({"ia_number": ia_num, "status": "skipped_no_authoritative_consent"})
+            results.append({"ia_number": ia_num, "status": "skipped_opted_out" if auth["opt_out"] else "skipped_no_authoritative_consent", "reason": auth["reason"]})
             continue
 
         board = str(row.get("board") or "CBSE").strip()
@@ -2020,6 +2263,8 @@ async def process_pending_group_invitations(
             consent_granted=effective_consent,
             ia_number=ia_num,
             idempotency_key=f"wa-grp:{ia_num}:{canonical_group_key}",
+            authorization_source=auth["source"],
+            authorization_reason=auth["reason"],
         )
         wa_status = str(wa_resp.get("status") or "skipped")
         with get_db_conn() as conn:

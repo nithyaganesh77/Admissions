@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import time
@@ -6,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
@@ -39,6 +40,26 @@ class WhatsAppConsentIn(BaseModel):
 
 class StudentArchiveIn(BaseModel):
     reason: Optional[str] = "Removed by administrator"
+
+
+class ConsentPolicyUpdateIn(BaseModel):
+    in_person_policy_enabled: bool
+    policy_note: Optional[str] = "In-person parent WhatsApp permission collected prior to first payment entry"
+    dispatch_held_messages: bool = True
+
+
+class ConsentExceptionIn(BaseModel):
+    phone: str
+    consent_source: str = "pre_payment_parent_declined"
+    reason: Optional[str] = "Parent declined WhatsApp permission prior to first payment entry"
+
+    @field_validator("phone", "consent_source")
+    @classmethod
+    def _require_exception_fields(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("Field is required and cannot be empty")
+        return cleaned
 
 
 class GroupDirectoryIn(BaseModel):
@@ -155,12 +176,15 @@ async def list_students(
             conditions.append(
                 "COALESCE(wcr.opt_out, FALSE) = FALSE "
                 "AND COALESCE(wcr.consent_granted, FALSE) = FALSE "
-                "AND COALESCE(s.whatsapp_consent, FALSE) = FALSE"
+                "AND COALESCE(s.whatsapp_consent, FALSE) = FALSE "
+                "AND NOT (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL)"
             )
         elif cs == "granted":
             conditions.append(
                 "COALESCE(wcr.opt_out, FALSE) = FALSE "
-                "AND (COALESCE(wcr.consent_granted, FALSE) = TRUE OR COALESCE(s.whatsapp_consent, FALSE) = TRUE)"
+                "AND (COALESCE(wcr.consent_granted, FALSE) = TRUE "
+                "OR COALESCE(s.whatsapp_consent, FALSE) = TRUE "
+                "OR (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL))"
             )
         elif cs in ("opted_out", "opt_out"):
             conditions.append("COALESCE(wcr.opt_out, FALSE) = TRUE")
@@ -174,6 +198,7 @@ async def list_students(
             ORDER BY wcr_inner.updated_at DESC
             LIMIT 1
         ) wcr ON TRUE
+        LEFT JOIN whatsapp_consent_policy wcp ON wcp.id = 1
     """
 
     where_sql = " AND ".join(conditions)
@@ -192,12 +217,13 @@ async def list_students(
                        s.agreed_fee::float AS agreed_fee, s.paid_amount::float AS paid_amount,
                        s.balance_fee::float AS balance_fee, s.next_due_date, s.payment_status,
                        s.onboarding_status, s.documind_document_id, s.documind_receipt_no, s.receipt_pdf_url,
-                       s.whatsapp_consent, s.updated_at,
+                       s.whatsapp_consent, s.whatsapp_auth_source, s.whatsapp_auth_reason, s.updated_at,
                        COALESCE(s.is_archived, FALSE) AS is_archived,
                        s.archived_at, s.archive_reason,
                        COALESCE(wcr.opt_out, FALSE) AS whatsapp_opt_out,
                        COALESCE(wcr.consent_granted, FALSE) AS wcr_consent_granted,
                        wcr.consent_source AS whatsapp_consent_source,
+                       (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL) AS wcp_policy_enabled,
                        COALESCE(gc.sync_status, CASE WHEN (s.is_historical OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)) THEN 'Not Applicable (Historical)' ELSE 'Contact Pending' END) AS contact_sync_status,
                        gc.contact_name AS contact_display_name,
                        (s.is_historical OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)) AS is_historical_student,
@@ -240,11 +266,23 @@ async def list_students(
             rows = cur.fetchall()
             for r in rows:
                 r["parent_phone_masked"] = mask_phone(r.pop("parent_phone", ""))
-                r["whatsapp_opt_out"] = bool(r.get("whatsapp_opt_out"))
+                opt_out = bool(r.get("whatsapp_opt_out"))
+                r["whatsapp_opt_out"] = opt_out
+                wcr_granted = bool(r.pop("wcr_consent_granted", False))
+                wcp_enabled = bool(r.pop("wcp_policy_enabled", False))
                 r["whatsapp_consent"] = bool(
-                    not r["whatsapp_opt_out"] and (r.get("whatsapp_consent") or r.pop("wcr_consent_granted", False))
+                    not opt_out and (r.get("whatsapp_consent") or wcr_granted or wcp_enabled)
                 )
-                r.pop("wcr_consent_granted", None)
+                if opt_out:
+                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or r.get("whatsapp_consent_source") or "parent_opted_out"
+                elif wcr_granted:
+                    r["whatsapp_auth_source"] = r.get("whatsapp_consent_source") or r.get("whatsapp_auth_source") or "explicit_consent_record"
+                elif wcp_enabled:
+                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "admission_policy_in_person_sop"
+                elif r["whatsapp_consent"]:
+                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "explicit_student_record"
+                else:
+                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "held_no_authoritative_consent"
                 r["is_test_record"] = r["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
                 r["eligibility_label"] = "Historical Student" if r.get("is_historical_student") else "New Eligible Admission"
 
@@ -277,6 +315,7 @@ async def list_students(
                   AND COALESCE(wcr.opt_out, FALSE) = FALSE
                   AND COALESCE(wcr.consent_granted, FALSE) = FALSE
                   AND COALESCE(s.whatsapp_consent, FALSE) = FALSE
+                  AND NOT (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL)
                 """
             )
             pending_consent_count = int((cur.fetchone() or {}).get("cnt") or 0)
@@ -304,12 +343,15 @@ async def list_students(
             )
             years = [r["academic_year"] for r in cur.fetchall()]
 
+    from services.payment_first_sync_service import get_whatsapp_consent_policy
+
     return {
         "total": total,
         "page": page,
         "page_size": page_size,
         "pending_consent_count": pending_consent_count,
         "archived_count": archived_count,
+        "consent_policy": get_whatsapp_consent_policy(),
         "items": rows,
         "filters": {"boards": boards, "classes": classes, "academic_years": years},
     }
@@ -369,7 +411,7 @@ async def get_student_profile(ia_number: str):
             contact_sync = cur.fetchone()
 
             cur.execute(
-                "SELECT id, template_name, category AS message_type, status, retry_count, last_error, created_at FROM whatsapp_outbox WHERE ia_number = %s ORDER BY created_at DESC LIMIT 10",
+                "SELECT id, template_name, category AS message_type, status, retry_count, last_error, authorization_source, authorization_reason, created_at FROM whatsapp_outbox WHERE ia_number = %s ORDER BY created_at DESC LIMIT 10",
                 (ia_number,),
             )
             wa_outbox = [{**o, "id": str(o["id"])} for o in cur.fetchall()]
@@ -404,6 +446,16 @@ async def get_student_profile(ia_number: str):
             in_hist = cur.fetchone() is not None
             stu_out["is_historical_student"] = bool(stu_out.get("is_historical") or in_hist)
             stu_out["eligibility_label"] = "Historical Student" if stu_out["is_historical_student"] else "New Eligible Admission"
+            from services.payment_first_sync_service import get_whatsapp_consent_policy, resolve_whatsapp_authorization
+
+            wa_auth = resolve_whatsapp_authorization(
+                ia_number=ia_number,
+                parent_phone=stu["parent_phone"],
+                student_consent=stu.get("whatsapp_consent"),
+            )
+            stu_out["whatsapp_consent"] = bool(wa_auth["eligible"])
+            stu_out["whatsapp_auth_source"] = stu_out.get("whatsapp_auth_source") or wa_auth["source"]
+            stu_out["whatsapp_auth_reason"] = stu_out.get("whatsapp_auth_reason") or wa_auth["reason"]
             return {
                 "student": stu_out,
                 "payments": payments,
@@ -411,6 +463,8 @@ async def get_student_profile(ia_number: str):
                 "whatsapp_outbox": wa_outbox,
                 "whatsapp_group_invite": group_invite,
                 "whatsapp_consent_record": consent_rec,
+                "whatsapp_authorization": wa_auth,
+                "whatsapp_consent_policy": get_whatsapp_consent_policy(),
                 "contact_sync": contact_sync,
                 "fee_verification": fee_seen_rows,
                 "timeline": logs,
@@ -562,9 +616,22 @@ async def record_student_whatsapp_consent(
                 ),
             )
             rec = cur.fetchone()
+            auth_source = body.consent_source
+            auth_reason = (
+                f"Explicit permission recorded ({body.consent_source})"
+                if body.consent_granted
+                else f"Permission declined/withdrawn ({body.consent_source})"
+            )
             cur.execute(
-                "UPDATE students SET whatsapp_consent = %s, updated_at = NOW() WHERE ia_number = %s",
-                (body.consent_granted, ia_number),
+                """
+                UPDATE students
+                SET whatsapp_consent = %s,
+                    whatsapp_auth_source = %s,
+                    whatsapp_auth_reason = %s,
+                    updated_at = NOW()
+                WHERE ia_number = %s
+                """,
+                (body.consent_granted, auth_source, auth_reason, ia_number),
             )
             if not body.consent_granted:
                 cur.execute(
@@ -1839,3 +1906,322 @@ async def preview_google_sheets(tab_name: str = "Master_Admissions"):
 @ui_router.post("/demo/failure-recovery-run", dependencies=[Depends(require_role("admin", "counselor"))])
 async def demo_endpoints_disabled():
     raise HTTPException(status_code=410, detail="Demo Mode endpoints are permanently disabled for staff.")
+
+
+def _phone_exception_hash(phone: str) -> str:
+    return hashlib.sha256(str(phone).strip().encode("utf-8")).hexdigest()[:24]
+
+
+@ui_router.get("/whatsapp/consent-policy", dependencies=[Depends(require_role("admin", "counselor", "accountant"))])
+async def get_consent_policy():
+    from services.payment_first_sync_service import get_whatsapp_consent_policy
+
+    return {"policy": get_whatsapp_consent_policy()}
+
+
+@ui_router.put("/whatsapp/consent-policy")
+async def update_consent_policy(
+    body: ConsentPolicyUpdateIn,
+    user: dict = Depends(require_role("admin")),
+):
+    from api.routes import _write_audit
+    from services.payment_first_sync_service import (
+        process_pending_group_invitations,
+        reconcile_and_retry_whatsapp_outbox,
+    )
+
+    note = (body.policy_note or "").strip()
+    if body.in_person_policy_enabled and not note:
+        raise HTTPException(status_code=422, detail="policy_note is required when approving the in-person admission consent policy.")
+
+    actor = str(user.get("username") or "admin")
+    policy_mode = "in_person_admission_sop" if body.in_person_policy_enabled else "explicit_record_only"
+    approved_by = actor if body.in_person_policy_enabled else None
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO whatsapp_consent_policy (
+                    id, in_person_policy_enabled, policy_mode, approved_by, approved_at, policy_note, updated_at
+                )
+                VALUES (1, %s, %s, %s, CASE WHEN %s THEN NOW() ELSE NULL END, %s, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    in_person_policy_enabled = EXCLUDED.in_person_policy_enabled,
+                    policy_mode = EXCLUDED.policy_mode,
+                    approved_by = EXCLUDED.approved_by,
+                    approved_at = CASE WHEN EXCLUDED.in_person_policy_enabled THEN NOW() ELSE NULL END,
+                    policy_note = EXCLUDED.policy_note,
+                    updated_at = NOW()
+                RETURNING in_person_policy_enabled, policy_mode, approved_by, approved_at, policy_note, updated_at
+                """,
+                (
+                    body.in_person_policy_enabled,
+                    policy_mode,
+                    approved_by,
+                    body.in_person_policy_enabled,
+                    note or None,
+                ),
+            )
+            policy_row = dict(cur.fetchone())
+
+    _write_audit(
+        actor,
+        str(user.get("role") or "admin"),
+        "whatsapp_consent_policy_updated",
+        "whatsapp_consent_policy:1",
+        details={
+            "in_person_policy_enabled": body.in_person_policy_enabled,
+            "policy_mode": policy_mode,
+            "policy_note": note,
+        },
+    )
+
+    dispatch_summary = None
+    settings = get_settings()
+    if (
+        body.in_person_policy_enabled
+        and body.dispatch_held_messages
+        and (settings.whatsapp_send_enabled or settings.whatsapp_mode == "mock")
+    ):
+        retry_res = await reconcile_and_retry_whatsapp_outbox()
+        invite_res = await process_pending_group_invitations()
+        dispatch_summary = {"outbox_retry": retry_res, "group_invites": invite_res}
+
+    return {"policy": policy_row, "dispatch": dispatch_summary}
+
+
+@ui_router.get("/whatsapp/consent-exceptions", dependencies=[Depends(require_role("admin", "counselor"))])
+async def list_consent_exceptions():
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT wcr.phone, wcr.consent_granted, wcr.opt_out, wcr.consent_source,
+                       wcr.consent_timestamp, wcr.updated_at,
+                       ARRAY_REMOVE(ARRAY_AGG(s.ia_number || ' (' || s.student_name || ')'), NULL) AS matched_students
+                FROM whatsapp_consent_records wcr
+                LEFT JOIN students s
+                  ON RIGHT(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g'), 10)
+                   = RIGHT(REGEXP_REPLACE(wcr.phone, '[^0-9]', '', 'g'), 10)
+                  AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
+                WHERE wcr.opt_out = TRUE
+                GROUP BY wcr.phone, wcr.consent_granted, wcr.opt_out, wcr.consent_source, wcr.consent_timestamp, wcr.updated_at
+                ORDER BY wcr.updated_at DESC
+                LIMIT 200
+                """
+            )
+            rows = cur.fetchall()
+    items = []
+    for r in rows:
+        raw_phone = str(r.get("phone") or "")
+        items.append(
+            {
+                "phone_hash": _phone_exception_hash(raw_phone),
+                "masked_phone": mask_phone(raw_phone),
+                "consent_source": r.get("consent_source") or "parent_opted_out",
+                "consent_timestamp": r.get("consent_timestamp"),
+                "updated_at": r.get("updated_at"),
+                "matched_students": r.get("matched_students") or [],
+                "is_whatsapp_stop": r.get("consent_source") == "whatsapp_inbound_stop",
+            }
+        )
+    return {"items": items}
+
+
+@ui_router.post("/whatsapp/consent-exceptions")
+async def record_consent_exception(
+    body: ConsentExceptionIn,
+    user: dict = Depends(require_role("admin", "counselor")),
+):
+    from api.routes import _write_audit
+    from services.payment_first_sync_service import is_historical_phone
+
+    if is_historical_phone(body.phone):
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by historical student protection: phone belongs to a historical baseline student.",
+        )
+    try:
+        norm_phone = normalize_indian_phone(body.phone)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    actor = str(user.get("username") or "admin")
+    src = body.consent_source.strip() or "pre_payment_parent_declined"
+    reason_text = (body.reason or "").strip() or f"Parent declined WhatsApp permission prior to payment entry ({src})"
+    matched_students: list[str] = []
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO whatsapp_consent_records (
+                    phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                )
+                VALUES (%s, FALSE, TRUE, %s, NOW(), NOW())
+                ON CONFLICT (phone) DO UPDATE SET
+                    consent_granted = FALSE,
+                    opt_out = TRUE,
+                    consent_source = EXCLUDED.consent_source,
+                    consent_timestamp = EXCLUDED.consent_timestamp,
+                    updated_at = NOW()
+                RETURNING consent_granted, opt_out, consent_source, consent_timestamp, updated_at
+                """,
+                (norm_phone, src),
+            )
+            rec = dict(cur.fetchone())
+            cur.execute(
+                """
+                UPDATE students s
+                SET whatsapp_consent = FALSE,
+                    whatsapp_auth_source = %s,
+                    whatsapp_auth_reason = %s,
+                    updated_at = NOW()
+                WHERE RIGHT(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                  AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
+                RETURNING s.ia_number
+                """,
+                (src, reason_text, norm_phone),
+            )
+            matched_students = [r["ia_number"] for r in cur.fetchall()]
+            if matched_students:
+                cur.execute(
+                    """
+                    UPDATE whatsapp_outbox
+                    SET status = 'skipped_opted_out',
+                        authorization_source = %s,
+                        authorization_reason = %s,
+                        next_retry_at = NULL,
+                        updated_at = NOW()
+                    WHERE ia_number = ANY(%s)
+                      AND status NOT IN ('sent', 'mock_sent', 'api_accepted', 'delivered', 'read', 'duplicate_prevented', 'cancelled_student_removed')
+                    """,
+                    (src, reason_text, matched_students),
+                )
+                cur.execute(
+                    """
+                    UPDATE whatsapp_group_invite_log
+                    SET status = 'cancelled_permission_declined',
+                        reason = %s
+                    WHERE ia_number = ANY(%s)
+                      AND status NOT IN ('sent', 'mock_sent', 'api_accepted', 'cancelled_student_removed')
+                    """,
+                    (reason_text, matched_students),
+                )
+
+    _write_audit(
+        actor,
+        str(user.get("role") or "admin"),
+        "whatsapp_consent_exception_recorded",
+        mask_phone(norm_phone),
+        details={"consent_source": src, "reason": reason_text, "matched_students": matched_students},
+    )
+    return {
+        "phone_hash": _phone_exception_hash(norm_phone),
+        "masked_phone": mask_phone(norm_phone),
+        "consent_source": src,
+        "matched_students": matched_students,
+        "record": rec,
+    }
+
+
+@ui_router.delete("/whatsapp/consent-exceptions")
+async def delete_consent_exception(
+    phone: Optional[str] = Query(default=None),
+    phone_hash: Optional[str] = Query(default=None),
+    override_stop: bool = Query(default=False),
+    user: dict = Depends(require_role("admin")),
+):
+    from api.routes import _write_audit
+    from services.payment_first_sync_service import resolve_whatsapp_authorization
+
+    if not phone and not phone_hash:
+        raise HTTPException(status_code=422, detail="Either phone or phone_hash query parameter is required.")
+
+    target_row = None
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            if phone:
+                try:
+                    norm_phone = normalize_indian_phone(phone)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                cur.execute(
+                    """
+                    SELECT phone, consent_source, opt_out
+                    FROM whatsapp_consent_records
+                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                    LIMIT 1
+                    """,
+                    (norm_phone,),
+                )
+                target_row = cur.fetchone()
+            else:
+                cur.execute("SELECT phone, consent_source, opt_out FROM whatsapp_consent_records WHERE opt_out = TRUE")
+                for row in cur.fetchall():
+                    if _phone_exception_hash(str(row["phone"])) == phone_hash:
+                        target_row = row
+                        break
+
+            if not target_row:
+                raise HTTPException(status_code=404, detail="Consent exception record not found.")
+
+            if target_row.get("consent_source") == "whatsapp_inbound_stop" and not override_stop:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot remove an inbound WhatsApp STOP opt-out without override_stop=true.",
+                )
+
+            target_phone = str(target_row["phone"])
+            cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (target_phone,))
+            cur.execute(
+                """
+                SELECT ia_number, parent_phone
+                FROM students
+                WHERE RIGHT(REGEXP_REPLACE(COALESCE(parent_phone, ''), '[^0-9]', '', 'g'), 10)
+                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                  AND demo_run_id IS NULL
+                  AND COALESCE(is_historical, FALSE) = FALSE
+                  AND COALESCE(is_archived, FALSE) = FALSE
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = students.ia_number)
+                """,
+                (target_phone,),
+            )
+            matching_students = cur.fetchall()
+
+    updated_students: list[str] = []
+    for stu in matching_students:
+        auth = resolve_whatsapp_authorization(
+            ia_number=stu["ia_number"],
+            parent_phone=stu["parent_phone"],
+            student_consent=False,
+        )
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE students
+                    SET whatsapp_consent = %s,
+                        whatsapp_auth_source = %s,
+                        whatsapp_auth_reason = %s,
+                        updated_at = NOW()
+                    WHERE ia_number = %s
+                    """,
+                    (auth["eligible"], auth["source"], auth["reason"], stu["ia_number"]),
+                )
+        updated_students.append(stu["ia_number"])
+
+    _write_audit(
+        str(user.get("username") or "admin"),
+        str(user.get("role") or "admin"),
+        "whatsapp_consent_exception_removed",
+        mask_phone(target_phone),
+        details={"previous_source": target_row.get("consent_source"), "updated_students": updated_students},
+    )
+    return {"deleted": True, "masked_phone": mask_phone(target_phone), "updated_students": updated_students}

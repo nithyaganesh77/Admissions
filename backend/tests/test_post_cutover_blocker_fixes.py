@@ -934,3 +934,352 @@ def test_consent_exception_opt_out_audit_and_no_payment_auto_grant(monkeypatch):
                 cur.execute("DELETE FROM students WHERE ia_number = %s", (stu_roll,))
                 cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (stu_phone,))
                 cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (stu_phone,))
+
+
+def test_admin_approved_in_person_policy_and_prepayment_exceptions(monkeypatch):
+    """
+    Verify administrator-approved documented in-person WhatsApp consent policy:
+    1. When policy is OFF and no individual consent record exists -> message is held with exact policy reason (zero fabricated records).
+    2. When Admin approves policy (PUT /api/v1/whatsapp/consent-policy, RBAC enforced):
+       - Eligible new student first payment runs DocuMind -> Google Contact -> Payment PDF -> Group Invite automatically.
+       - Subsequent payment sends PDF automatically without duplicating contact or group invite.
+       - Authorization source is recorded accurately as 'admission_policy_in_person_sop' with ZERO fabricated rows in whatsapp_consent_records.
+    3. Pre-payment parent declined exception (POST /api/v1/whatsapp/consent-exceptions) blocks WhatsApp even with policy ON,
+       while still generating DocuMind PDF and saving Google Contact; STOP opt-out deletion requires override_stop=true.
+    """
+    import hashlib
+    import hmac
+    import json
+    from typing import Any
+    from api.main import app
+    from api.security import create_access_token
+    from fastapi.testclient import TestClient
+    from services.payment_first_sync_service import reconcile_and_retry_whatsapp_outbox
+
+    client = TestClient(app)
+    tag = uuid.uuid4().hex[:6].upper()
+    num_suffix = int(tag, 16) % 900000
+
+    # Student A: admitted before policy is enabled -> held -> auto-dispatched when policy enabled
+    # Student B: admitted after policy is enabled -> immediate end-to-end PDF + Contact + Group Invite -> subsequent PDF
+    # Student C: parent declined BEFORE payment entry -> PDF + Contact succeed, WhatsApp held as skipped_opted_out
+    roll_a = f"IA-POL-A-{tag}"
+    roll_b = f"IA-POL-B-{tag}"
+    roll_c = f"IA-POL-C-{tag}"
+    phone_a = f"+9191{num_suffix:06d}11"
+    phone_b = f"+9192{num_suffix:06d}22"
+    phone_c = f"+9193{num_suffix:06d}33"
+    group_key = f"cbse|10|physics|pol-{tag}".lower()
+    created_ev_keys: list[str] = []
+
+    paid_state = {
+        roll_a: {"fid": 884001, "fee_paid": 10000, "total_fee": 25000, "phone": phone_a, "name": "Aarav Pol"},
+        roll_b: {"fid": 884002, "fee_paid": 0, "total_fee": 25000, "phone": phone_b, "name": "Bhavna Pol"},
+        roll_c: {"fid": 884003, "fee_paid": 0, "total_fee": 25000, "phone": phone_c, "name": "Charan Pol"},
+    }
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            s = str(sql)
+            if "FROM public.students" in s:
+                rows = []
+                for rn, st in paid_state.items():
+                    if st["fee_paid"] > 0:
+                        rows.append((
+                            st["fid"],
+                            rn,
+                            st["total_fee"],
+                            st["fee_paid"],
+                            date(2027, 2, 15),
+                            st["name"],
+                            "10",
+                            "CBSE",
+                            st["phone"],
+                            f"Parent of {rn}",
+                            None,
+                            f"pol-{tag}",
+                            None,
+                            None,
+                        ))
+                self._rows = rows
+            elif "FROM public.student_subjects" in s:
+                self._rows = [("Physics",)]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return self._rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _StubDM:
+        async def create_receipt(self, payload):
+            no = f"ACK-POL-{payload['ia_number']}-{payload['installment_number']}"
+            return {"document_id": f"doc-{no}", "receipt_number": no}
+
+        async def download_document_pdf(self, doc_id, fallback_student=None):
+            return b"%PDF-1.4\n%inperson-policy-test\n"
+
+    class _StubGC:
+        def __init__(self):
+            self.calls = []
+
+        async def sync_contact(self, **kwargs):
+            self.calls.append(kwargs["raw_phone"])
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                        VALUES (%s, %s, %s, 'Saved to Google Contacts', NOW())
+                        ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
+                        """,
+                        (kwargs["raw_phone"], kwargs["name"], f"people/{tag}_{len(self.calls)}"),
+                    )
+            return {"status": "Saved to Google Contacts", "resource_name": f"people/{tag}_{len(self.calls)}"}
+
+    wa_sends: list[dict[str, Any]] = []
+    stub_dm = _StubDM()
+    stub_gc = _StubGC()
+
+    async def _fake_send(self, **kwargs):
+        ok, reason = self.check_consent(kwargs["to_phone"], kwargs.get("consent_granted", True))
+        auth_src = kwargs.get("authorization_source") or ("explicit_consent_record" if ok else reason)
+        auth_rsn = kwargs.get("authorization_reason") or ""
+        wamid = f"wamid.pol.{len(wa_sends) + 1}.{tag}" if ok else None
+        outbox_id = self._record_outbox(
+            idempotency_key=kwargs.get("idempotency_key") or f"pol-{uuid.uuid4().hex[:6]}",
+            ia_number=kwargs.get("ia_number"),
+            masked_phone=f"+91******{str(kwargs['to_phone'])[-4:]}",
+            template_name=kwargs["template_name"],
+            body_params=kwargs.get("body_params") or [],
+            document_id=kwargs.get("document_id"),
+            status="api_accepted" if ok else reason,
+            wamid=wamid,
+            last_error=None if ok else auth_rsn,
+            authorization_source=auth_src,
+            authorization_reason=auth_rsn,
+        )
+        if not ok:
+            return {"status": reason, "outbox_id": outbox_id, "message_id": None}
+        wa_sends.append({
+            "ia_number": kwargs.get("ia_number"),
+            "template_name": kwargs["template_name"],
+            "authorization_source": auth_src,
+            "wamid": wamid,
+        })
+        return {"status": "api_accepted", "outbox_id": outbox_id, "message_id": wamid}
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "documind_mode", "live")
+    monkeypatch.setattr(settings, "documind_production_ack_enabled", True)
+    monkeypatch.setattr(settings, "whatsapp_mode", "remote_test")
+    monkeypatch.setattr(settings, "whatsapp_send_enabled", True)
+    monkeypatch.setattr(settings, "whatsapp_app_secret", "test-meta-secret-pol")
+    monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
+    monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", f"{roll_a},{roll_b},{roll_c}")
+    monkeypatch.setattr(WhatsAppClient, "send_template_message", _fake_send)
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE whatsapp_consent_policy
+                SET in_person_policy_enabled = FALSE, policy_mode = 'explicit_record_only',
+                    approved_by = NULL, approved_at = NULL
+                WHERE id = 1
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO group_directory (board, class_grade, subject, batch, group_name, group_invite_link, is_active, active)
+                VALUES ('CBSE', '10', 'Physics', %s, 'Pol Test Batch', 'https://chat.whatsapp.com/TestPolBatch123', TRUE, TRUE)
+                """,
+                (f"pol-{tag}",),
+            )
+
+    try:
+        # 1. Policy OFF -> Roll A payment is held accurately with zero fabricated consent rows
+        res_off = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=stub_dm,
+                contacts_client=stub_gc,
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res_off["new_payments"] == 1
+        assert len(wa_sends) == 0
+        item_a = next(i for i in res_off["results"] if i["ia_number"] == roll_a)
+        assert item_a["whatsapp_pdf_status"] == "skipped_no_authoritative_consent"
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT whatsapp_consent, whatsapp_auth_source, whatsapp_auth_reason FROM students WHERE ia_number = %s", (roll_a,))
+                sa = cur.fetchone()
+                assert sa["whatsapp_consent"] is False
+                assert sa["whatsapp_auth_source"] == "held_no_authoritative_consent"
+                assert "not enabled" in (sa["whatsapp_auth_reason"] or "").lower()
+                cur.execute("SELECT 1 FROM whatsapp_consent_records WHERE phone = %s", (phone_a,))
+                assert cur.fetchone() is None
+
+        # 2. Non-admin cannot approve admission policy; Admin approves policy -> dispatches held Roll A
+        coun_tok = create_access_token("coun_pol", "counselor")
+        assert client.put(
+            "/api/v1/whatsapp/consent-policy",
+            headers={"Authorization": f"Bearer {coun_tok}"},
+            json={"in_person_policy_enabled": True, "policy_note": "SOP"},
+        ).status_code == 403
+
+        r_pol = client.put(
+            "/api/v1/whatsapp/consent-policy",
+            headers=_admin_hdr(),
+            json={
+                "in_person_policy_enabled": True,
+                "policy_note": "Parents grant in-person WhatsApp consent before payment entry",
+                "dispatch_held_messages": False,
+            },
+        )
+        assert r_pol.status_code == 200
+        assert r_pol.json()["policy"]["in_person_policy_enabled"] is True
+        assert r_pol.json()["policy"]["policy_mode"] == "in_person_admission_sop"
+
+        # Worker recovery sweeps held Roll A cleanly
+        retry_res = asyncio.run(reconcile_and_retry_whatsapp_outbox(documind_client=stub_dm, whatsapp_client=WhatsAppClient()))
+        assert any(r["ia_number"] == roll_a and r["status"] == "api_accepted" for r in retry_res["results"])
+
+        # 3. Record pre-payment declined exception for Roll C BEFORE payment arrives; historical phone blocked (403)
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT s.parent_phone FROM students s
+                    WHERE (s.is_historical = TRUE OR EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number))
+                      AND LENGTH(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g')) >= 10
+                    LIMIT 1
+                    """
+                )
+                hist_row = cur.fetchone()
+        if hist_row:
+            assert client.post(
+                "/api/v1/whatsapp/consent-exceptions",
+                headers=_admin_hdr(),
+                json={"phone": hist_row["parent_phone"]},
+            ).status_code == 403
+
+        r_exc = client.post(
+            "/api/v1/whatsapp/consent-exceptions",
+            headers=_admin_hdr(),
+            json={"phone": phone_c, "reason": "Parent declined WhatsApp at desk"},
+        )
+        assert r_exc.status_code == 200
+        phone_c_hash = r_exc.json()["phone_hash"]
+
+        # 4. Now Roll B (policy-authorized) and Roll C (pre-payment declined) pay first installment
+        paid_state[roll_b]["fee_paid"] = 12000
+        paid_state[roll_c]["fee_paid"] = 12000
+        res_on = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=stub_dm,
+                contacts_client=stub_gc,
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res_on["new_payments"] == 2
+        item_b = next(i for i in res_on["results"] if i["ia_number"] == roll_b)
+        item_c = next(i for i in res_on["results"] if i["ia_number"] == roll_c)
+        assert item_b["whatsapp_pdf_status"] == "api_accepted"
+        assert item_b["whatsapp_invite_status"] == "api_accepted"
+        assert item_c["whatsapp_pdf_status"] == "skipped_opted_out"
+        assert item_c["whatsapp_invite_status"] == "skipped_opted_out"
+        assert phone_c in stub_gc.calls  # Contact + DocuMind PDF still run cleanly for declined student
+
+        # Zero fabricated consent rows in whatsapp_consent_records for Roll B!
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM whatsapp_consent_records WHERE phone = %s", (phone_b,))
+                assert cur.fetchone() is None
+                cur.execute("SELECT whatsapp_consent, whatsapp_auth_source FROM students WHERE ia_number = %s", (roll_b,))
+                sb = cur.fetchone()
+                assert sb["whatsapp_consent"] is True
+                assert sb["whatsapp_auth_source"] == "admission_policy_in_person_sop"
+                cur.execute("SELECT authorization_source FROM whatsapp_outbox WHERE ia_number = %s AND template_name = 'payment_acknowledgement' LIMIT 1", (roll_b,))
+                assert cur.fetchone()["authorization_source"] == "admission_policy_in_person_sop"
+
+        # 5. Subsequent payment for Roll B -> sends new PDF without repeating Contact or Group Invite
+        contacts_before = stub_gc.calls.count(phone_b)
+        wa_b_before = len([w for w in wa_sends if w["ia_number"] == roll_b])
+        paid_state[roll_b]["fee_paid"] = 20000
+        res_sub = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=stub_dm,
+                contacts_client=stub_gc,
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res_sub["new_payments"] == 1
+        item_b2 = next(i for i in res_sub["results"] if i["ia_number"] == roll_b)
+        assert item_b2["is_first_payment"] is False
+        assert item_b2["whatsapp_pdf_status"] == "api_accepted"
+        assert item_b2["whatsapp_invite_status"] == "skipped_subsequent_payment"
+        assert stub_gc.calls.count(phone_b) == contacts_before
+        assert len([w for w in wa_sends if w["ia_number"] == roll_b]) == wa_b_before + 1
+
+        # 6. Pre-payment decline exception can be listed (masked only) and cleared; inbound STOP cannot be cleared without override_stop=true
+        exc_list = client.get("/api/v1/whatsapp/consent-exceptions", headers=_admin_hdr()).json()["items"]
+        assert any(e["phone_hash"] == phone_c_hash and roll_c in " ".join(e["matched_students"]) for e in exc_list)
+        r_del_c = client.delete(f"/api/v1/whatsapp/consent-exceptions?phone_hash={phone_c_hash}", headers=_admin_hdr())
+        assert r_del_c.status_code == 200
+        assert roll_c in r_del_c.json()["updated_students"]
+
+        m_stop = f"wamid.polstop.{tag}"
+        created_ev_keys.append(f"msg:{m_stop}")
+        payload_stop = json.dumps({"entry": [{"changes": [{"value": {"messages": [{"id": m_stop, "from": phone_b.lstrip("+"), "type": "text", "text": {"body": "STOP"}}]}}]}]}).encode("utf-8")
+        sig_stop = "sha256=" + hmac.new(b"test-meta-secret-pol", payload_stop, hashlib.sha256).hexdigest()
+        assert client.post("/webhooks/whatsapp", content=payload_stop, headers={"X-Hub-Signature-256": sig_stop, "Content-Type": "application/json"}).status_code == 200
+        assert client.delete(f"/api/v1/whatsapp/consent-exceptions?phone={phone_b}", headers=_admin_hdr()).status_code == 409
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE whatsapp_consent_policy
+                    SET in_person_policy_enabled = FALSE, policy_mode = 'explicit_record_only',
+                        approved_by = NULL, approved_at = NULL
+                    WHERE id = 1
+                    """
+                )
+                cur.execute("DELETE FROM audit_logs WHERE resource = 'whatsapp_consent_policy:1' OR action IN ('whatsapp_consent_policy_updated', 'whatsapp_consent_exception_recorded', 'whatsapp_consent_exception_removed')")
+                cur.execute("DELETE FROM group_directory WHERE batch = %s", (f"pol-{tag}",))
+                for ek in created_ev_keys:
+                    cur.execute("DELETE FROM whatsapp_webhook_events WHERE event_key = %s", (ek,))
+                for rn in (roll_a, roll_b, roll_c):
+                    cur.execute("DELETE FROM automation_logs WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM payment_first_fee_seen WHERE roll_no = %s", (rn,))
+                    cur.execute("DELETE FROM payments WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM students WHERE ia_number = %s", (rn,))
+                for fid in (884001, 884002, 884003):
+                    cur.execute("DELETE FROM payment_first_fee_seen WHERE remote_fee_id = %s", (fid,))
+                for ph in (phone_a, phone_b, phone_c):
+                    cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (ph,))
+                    cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (ph,))

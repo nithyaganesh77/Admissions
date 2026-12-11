@@ -54,8 +54,6 @@ class WhatsAppClient:
         return norm in allow or phone in allow
 
     def check_consent(self, phone: str, consent_granted: bool, guardian_authorized: bool = False) -> tuple[bool, str]:
-        if not consent_granted:
-            return False, "skipped_no_authoritative_consent"
         try:
             norm = normalize_indian_phone(phone)
         except ValueError:
@@ -63,13 +61,19 @@ class WhatsAppClient:
         with get_db_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT consent_granted, opt_out, guardian_authorized FROM whatsapp_consent_records WHERE phone = %s LIMIT 1",
+                    """
+                    SELECT consent_granted, opt_out, guardian_authorized
+                    FROM whatsapp_consent_records
+                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                    LIMIT 1
+                    """,
                     (norm,),
                 )
                 row = cur.fetchone()
                 if row and row.get("opt_out"):
                     return False, "skipped_opted_out"
-                if row and not row.get("consent_granted") and not consent_granted:
+                if not consent_granted:
                     return False, "skipped_no_authoritative_consent"
         return True, "ok"
 
@@ -146,6 +150,8 @@ class WhatsAppClient:
         wamid: Optional[str] = None,
         last_error: Optional[str] = None,
         next_retry_at: Optional[datetime] = None,
+        authorization_source: Optional[str] = None,
+        authorization_reason: Optional[str] = None,
     ) -> str:
         with get_db_conn() as conn:
             with conn.cursor() as cur:
@@ -153,14 +159,17 @@ class WhatsAppClient:
                     """
                     INSERT INTO whatsapp_outbox (
                         idempotency_key, ia_number, masked_phone, template_name,
-                        body_params, document_id, status, wamid, last_error, next_retry_at
+                        body_params, document_id, status, wamid, last_error, next_retry_at,
+                        authorization_source, authorization_reason
                     )
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (idempotency_key) DO UPDATE
                         SET status = EXCLUDED.status,
                             wamid = COALESCE(EXCLUDED.wamid, whatsapp_outbox.wamid),
                             last_error = EXCLUDED.last_error,
                             next_retry_at = EXCLUDED.next_retry_at,
+                            authorization_source = COALESCE(EXCLUDED.authorization_source, whatsapp_outbox.authorization_source),
+                            authorization_reason = COALESCE(EXCLUDED.authorization_reason, whatsapp_outbox.authorization_reason),
                             retry_count = whatsapp_outbox.retry_count + 1,
                             updated_at = NOW()
                     RETURNING id
@@ -176,6 +185,8 @@ class WhatsAppClient:
                         wamid,
                         last_error,
                         next_retry_at,
+                        authorization_source,
+                        authorization_reason,
                     ),
                 )
                 return str(cur.fetchone()["id"])
@@ -192,6 +203,8 @@ class WhatsAppClient:
         document_id: str | None = None,
         ia_number: str | None = None,
         idempotency_key: str | None = None,
+        authorization_source: str | None = None,
+        authorization_reason: str | None = None,
     ) -> dict[str, Any]:
         idem_key = idempotency_key or f"{template_name}:{ia_number or mask_phone(to_phone)}:{uuid.uuid4().hex[:10]}"
         masked = mask_phone(to_phone)
@@ -215,6 +228,12 @@ class WhatsAppClient:
 
         # 2. Consent & opt-out verification
         consent_ok, consent_reason = self.check_consent(to_phone, consent_granted)
+        effective_auth_source = authorization_source or (
+            "explicit_consent_record" if consent_ok else consent_reason
+        )
+        effective_auth_reason = authorization_reason or (
+            "Permission verified" if consent_ok else "Held: consent eligibility not verified"
+        )
         if not consent_ok:
             outbox_id = self._record_outbox(
                 idempotency_key=idem_key,
@@ -224,6 +243,9 @@ class WhatsAppClient:
                 body_params=body_params,
                 document_id=document_id,
                 status=consent_reason,
+                last_error=effective_auth_reason[:400] if effective_auth_reason else None,
+                authorization_source=effective_auth_source,
+                authorization_reason=effective_auth_reason,
             )
             return {
                 "status": consent_reason,
@@ -231,6 +253,8 @@ class WhatsAppClient:
                 "provider": "cloud_api",
                 "message_id": None,
                 "template_name": template_name,
+                "authorization_source": effective_auth_source,
+                "authorization_reason": effective_auth_reason,
             }
 
         wa_phone = to_phone.lstrip("+")
@@ -251,6 +275,8 @@ class WhatsAppClient:
                 document_id=document_id,
                 status="api_accepted",
                 wamid=wamid,
+                authorization_source=effective_auth_source,
+                authorization_reason=effective_auth_reason,
             )
             return {
                 "status": "sent",
@@ -275,6 +301,8 @@ class WhatsAppClient:
                 body_params=body_params,
                 document_id=document_id,
                 status="skipped_send_disabled",
+                authorization_source=effective_auth_source,
+                authorization_reason=effective_auth_reason,
             )
             return {
                 "status": "skipped_send_disabled",
@@ -373,6 +401,8 @@ class WhatsAppClient:
                     document_id=document_id,
                     status="api_accepted",
                     wamid=msg_id,
+                    authorization_source=effective_auth_source,
+                    authorization_reason=effective_auth_reason,
                 )
                 return {
                     "status": "api_accepted",
@@ -395,6 +425,8 @@ class WhatsAppClient:
                     status="needs_reconciliation",
                     last_error=reason[:400],
                     next_retry_at=None,
+                    authorization_source=effective_auth_source,
+                    authorization_reason=effective_auth_reason,
                 )
                 return {
                     "status": "needs_reconciliation",
@@ -421,6 +453,8 @@ class WhatsAppClient:
             status="failed",
             last_error=str(last_exc)[:400],
             next_retry_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            authorization_source=effective_auth_source,
+            authorization_reason=effective_auth_reason,
         )
         return {
             "status": "failed",
