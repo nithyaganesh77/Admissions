@@ -105,6 +105,7 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const payments = data.payments || [];
   const contactSync = data.contact_sync;
   const waOutbox = data.whatsapp_outbox || [];
+  const waGroupInvite = data.whatsapp_group_invite;
   const waConsentRec = data.whatsapp_consent_record;
   const feeVerification = data.fee_verification || [];
   const batchGroup = data.batch_group;
@@ -247,7 +248,7 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
               <MessageSquare className="h-4 w-4 text-emerald-600" />
-              WhatsApp Group Invite
+              WhatsApp Consent & Delivery
             </div>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
@@ -266,10 +267,20 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
             </span>
           </div>
           <div className="text-xs text-slate-800 font-medium">
-            {batchGroup ? `${batchGroup.board} Class ${batchGroup.class_grade} (${batchGroup.batch || '26-27'})` : 'No batch group matched'}
+            {batchGroup ? `Group: ${batchGroup.board} Class ${batchGroup.class_grade} (${batchGroup.batch || s.academic_year || '26-27'})` : `No active batch group matched (${s.board} Class ${s.class_grade}${s.academic_year ? ` · ${s.academic_year}` : ''})`}
           </div>
-          <div className="text-[11px] text-slate-500">
-            {waOutbox[0] ? `Outbox: ${waOutbox[0].status}` : 'Not queued (held / pending authorization)'}
+          <div className="text-[11px] text-slate-500 space-y-0.5">
+            <div>
+              {waOutbox[0]
+                ? `Payment PDF (${waOutbox[0].template_name}): ${waOutbox[0].status}`
+                : 'Payment PDF: Not queued yet'}
+            </div>
+            {waGroupInvite && (
+              <div>
+                Group Invite: {waGroupInvite.status}
+                {waGroupInvite.reason ? ` (${waGroupInvite.reason})` : ''}
+              </div>
+            )}
           </div>
           {waConsentRec && (
             <div className="text-[11px] text-slate-500">

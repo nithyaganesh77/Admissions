@@ -33,6 +33,10 @@ export interface StudentRow {
   documind_receipt_no?: string | null;
   receipt_pdf_url?: string | null;
   whatsapp_consent?: boolean;
+  whatsapp_opt_out?: boolean;
+  whatsapp_consent_source?: string | null;
+  whatsapp_pdf_status?: string | null;
+  whatsapp_group_invite_status?: string | null;
   contact_sync_status?: string;
   contact_display_name?: string | null;
   whatsapp_invite_status?: string | null;

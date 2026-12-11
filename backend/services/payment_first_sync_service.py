@@ -598,12 +598,17 @@ async def sync_confirmed_payments(
         is_first_payment = existing_student is None or existing_pay_cnt == 0
 
         if existing_student is None:
+            raw_parent_phone = str(s_phone or s_sec or "").strip()
+            prerecorded_consent = False
+            if raw_parent_phone:
+                prerecorded_consent = _resolve_effective_whatsapp_consent(raw_parent_phone, False)
+
             adm_res = confirm_admission_and_first_payment(
                 {
                     "ia_number": r_no,
                     "student_name": s_name or "Student",
                     "parent_name": s_pname or "Parent",
-                    "parent_phone": s_phone or s_sec,
+                    "parent_phone": raw_parent_phone,
                     "student_phone": _safe_optional_phone(s_sec),
                     "class_grade": class_grade,
                     "board": board,
@@ -617,7 +622,7 @@ async def sync_confirmed_payments(
                     "payment_method": "Cumulative Fee Sync",
                     "admission_status": "Converted",
                     "payment_verified": True,
-                    "whatsapp_consent": False,
+                    "whatsapp_consent": prerecorded_consent,
                 }
             )
             student_row = adm_res["student"]
@@ -1496,6 +1501,20 @@ async def reconcile_and_retry_whatsapp_outbox(
                           AND wo.retry_count < %s
                           AND (wo.next_retry_at IS NULL OR wo.next_retry_at <= NOW())
                       )
+                      OR (
+                          wo.status = 'skipped_no_authoritative_consent'
+                          AND s.demo_run_id IS NULL
+                          AND (
+                              COALESCE(s.whatsapp_consent, FALSE) = TRUE
+                              OR EXISTS (
+                                  SELECT 1 FROM whatsapp_consent_records wcr
+                                  WHERE RIGHT(REGEXP_REPLACE(wcr.phone, '[^0-9]', '', 'g'), 10)
+                                      = RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                                    AND wcr.consent_granted = TRUE
+                                    AND COALESCE(wcr.opt_out, FALSE) = FALSE
+                              )
+                          )
+                      )
                   )
                 ORDER BY wo.created_at ASC
                 LIMIT 20
@@ -1659,15 +1678,21 @@ async def dispatch_pending_whatsapp_after_consent(
                 SELECT transaction_ref, amount, documind_document_id, documind_receipt_no, installment_no
                 FROM payments
                 WHERE ia_number = %s
-                ORDER BY installment_no DESC
-                LIMIT 1
+                  AND (documind_document_id IS NOT NULL OR documind_receipt_no IS NOT NULL)
+                ORDER BY installment_no ASC, created_at ASC
                 """,
                 (ia_number,),
             )
-            latest_pay = cur.fetchone()
+            doc_payments = cur.fetchall()
 
-    if not latest_pay:
-        return {"status": "no_confirmed_payment_yet"}
+    if not doc_payments:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM payments WHERE ia_number = %s LIMIT 1", (ia_number,))
+                has_any_pay = cur.fetchone() is not None
+        if not has_any_pay:
+            return {"status": "no_confirmed_payment_yet"}
+        return {"status": "held_acknowledgement_pending"}
 
     effective_consent = _resolve_effective_whatsapp_consent(
         student_row["parent_phone"],
@@ -1676,21 +1701,42 @@ async def dispatch_pending_whatsapp_after_consent(
     if not effective_consent:
         return {"status": "skipped_no_authoritative_consent"}
 
-    doc_id = latest_pay.get("documind_document_id") or student_row.get("documind_document_id")
-    receipt_no = latest_pay.get("documind_receipt_no") or student_row.get("documind_receipt_no")
-    if not (doc_id or receipt_no):
-        return {"status": "held_acknowledgement_pending"}
-
-    event_ref = str(latest_pay["transaction_ref"])
-    balance_val = float(
-        student_row["balance_fee"]
-        if student_row.get("balance_fee") is not None
-        else max(float(student_row.get("agreed_fee") or 0) - float(student_row.get("paid_amount") or 0), 0.0)
-    )
     due_str = (
         student_row["next_due_date"].isoformat()
         if hasattr(student_row.get("next_due_date"), "isoformat")
         else (str(student_row["next_due_date"]) if student_row.get("next_due_date") else None)
+    )
+    agreed_total = float(student_row.get("agreed_fee") or 0)
+    running_paid = 0.0
+    earlier_statuses: list[dict[str, Any]] = []
+    for pay_item in doc_payments[:-1]:
+        p_amt = float(pay_item["amount"])
+        running_paid += p_amt
+        p_doc_id = pay_item.get("documind_document_id") or student_row.get("documind_document_id")
+        p_rec_no = pay_item.get("documind_receipt_no") or student_row.get("documind_receipt_no")
+        p_ref = str(pay_item["transaction_ref"])
+        p_bal = max(agreed_total - running_paid, 0.0)
+        st = await _deliver_whatsapp_payment_acknowledgement(
+            student_row=dict(student_row),
+            doc_id=str(p_doc_id) if p_doc_id else None,
+            receipt_no=str(p_rec_no) if p_rec_no else None,
+            event_ref=p_ref,
+            payment_amount=p_amt,
+            balance_fee=p_bal,
+            next_due_date=due_str,
+            documind_client=documind_client,
+            whatsapp_client=whatsapp_client,
+        )
+        earlier_statuses.append({"transaction_ref": p_ref, "status": st})
+
+    latest_pay = doc_payments[-1]
+    doc_id = latest_pay.get("documind_document_id") or student_row.get("documind_document_id")
+    receipt_no = latest_pay.get("documind_receipt_no") or student_row.get("documind_receipt_no")
+    event_ref = str(latest_pay["transaction_ref"])
+    balance_val = float(
+        student_row["balance_fee"]
+        if student_row.get("balance_fee") is not None
+        else max(agreed_total - float(student_row.get("paid_amount") or 0), 0.0)
     )
     contact_status, wa_pdf_status, wa_invite_status = await _complete_post_receipt_onboarding_with_pdf(
         student_row=dict(student_row),
@@ -1714,6 +1760,7 @@ async def dispatch_pending_whatsapp_after_consent(
         "contact_sync_status": contact_status,
         "whatsapp_pdf_status": wa_pdf_status,
         "whatsapp_invite_status": wa_invite_status,
+        "earlier_installments": earlier_statuses,
     }
 
 

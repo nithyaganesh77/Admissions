@@ -811,6 +811,27 @@ async def dashboard_overview(period: str = "monthly"):
                     """
                 )
             monthly = cur.fetchall()
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS pending_consent
+                FROM students s
+                LEFT JOIN LATERAL (
+                    SELECT consent_granted, opt_out
+                    FROM whatsapp_consent_records wcr_inner
+                    WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(wcr_inner.phone, '[^0-9]', '', 'g'), 10)
+                    ORDER BY wcr_inner.updated_at DESC
+                    LIMIT 1
+                ) wcr ON TRUE
+                WHERE {real_filter}
+                  AND COALESCE(s.paid_amount, 0) > 0
+                  AND COALESCE(wcr.opt_out, FALSE) = FALSE
+                  AND COALESCE(wcr.consent_granted, FALSE) = FALSE
+                  AND COALESCE(s.whatsapp_consent, FALSE) = FALSE
+                """
+            )
+            pending_consent_count = int((cur.fetchone() or {}).get("pending_consent") or 0)
+
             settings = get_settings()
             from services.payment_first_sync_service import get_payment_sync_state
             return {
@@ -830,12 +851,14 @@ async def dashboard_overview(period: str = "monthly"):
                     "pending_invoices": pending_receipts,
                     "pending_verifications": pffs_counts["pending_verification"] or 0,
                     "decreased_fee_alerts": pffs_counts["decreased_fee"] or 0,
+                    "pending_consent_count": pending_consent_count,
                     "test_records_excluded": test_count,
                 },
                 "todays_tasks": {
                     "pending_payments": stu["pending_payments_count"],
                     "pending_receipts": pending_receipts,
                     "pending_verifications": pffs_counts["pending_verification"] or 0,
+                    "pending_whatsapp_consent": pending_consent_count,
                     "admissions_attention": stu["onboarding_attention"],
                     "failed_operations": logs["failed"],
                 },
