@@ -420,25 +420,27 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
               {waConsentRec.consent_timestamp ? ` · ${formatDateIN(waConsentRec.consent_timestamp)}` : ''}
             </div>
           )}
-          {user.role === 'admin' && (
+          {user.role === 'admin' && !s.is_historical_student && !s.is_archived && (
             <form onSubmit={handleSaveConsent} className="pt-2 mt-2 border-t border-slate-100 space-y-2">
-              <div className="text-[11px] font-semibold text-slate-700">Record WhatsApp Consent (Admin)</div>
+              <div className="text-[11px] font-semibold text-slate-700">
+                Permission Exception / Opt-Out Control (Admin)
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <select
                   value={consentGranted ? 'granted' : 'revoked'}
                   onChange={(e) => setConsentGranted(e.target.value === 'granted')}
-                  aria-label="WhatsApp consent decision"
+                  aria-label="WhatsApp permission exception"
                   className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                 >
-                  <option value="granted">Consent Granted</option>
-                  <option value="revoked">Not Granted / Opt-Out</option>
+                  <option value="revoked">Declined / Withdraw Permission (Opt-Out)</option>
+                  <option value="granted">Documented Permission Eligible (Override)</option>
                 </select>
                 <input
                   type="date"
                   required
                   value={consentDate}
                   onChange={(e) => setConsentDate(e.target.value)}
-                  aria-label="Consent date"
+                  aria-label="Exception date"
                   className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                 />
               </div>
@@ -448,16 +450,18 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
                   required
                   value={consentSource}
                   onChange={(e) => setConsentSource(e.target.value)}
-                  placeholder="Consent source (e.g. Admission Form)"
-                  aria-label="Consent source"
+                  placeholder="Exception / admission record reason"
+                  aria-label="Exception reason"
                   className="flex-1 min-w-0 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                 />
                 <button
                   type="submit"
                   disabled={savingConsent}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
+                  className={`px-3 py-1.5 rounded-lg text-white text-xs font-semibold shrink-0 ${
+                    consentGranted ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-rose-600 hover:bg-rose-700'
+                  }`}
                 >
-                  {savingConsent ? 'Saving...' : 'Save'}
+                  {savingConsent ? 'Saving...' : consentGranted ? 'Apply Exception' : 'Mark Opted Out'}
                 </button>
               </div>
               {consentMsg && <div className="text-[11px] text-indigo-700">{consentMsg}</div>}

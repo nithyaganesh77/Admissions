@@ -41,37 +41,6 @@ class StudentArchiveIn(BaseModel):
     reason: Optional[str] = "Removed by administrator"
 
 
-class BulkWhatsAppConsentIn(BaseModel):
-    ia_numbers: list[str]
-    consent_granted: bool = True
-    consent_date: str = Field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat())
-    consent_source: str = "Written Admission Form"
-
-    @field_validator("consent_date", "consent_source")
-    @classmethod
-    def _require_bulk_consent_fields(cls, v: str) -> str:
-        cleaned = (v or "").strip()
-        if not cleaned:
-            raise ValueError("Field is required and cannot be empty")
-        return cleaned
-
-    @field_validator("ia_numbers")
-    @classmethod
-    def _validate_ia_numbers(cls, v: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        seen: set[str] = set()
-        for raw in v or []:
-            item = str(raw or "").strip()
-            if item and item not in seen:
-                seen.add(item)
-                cleaned.append(item)
-        if not cleaned:
-            raise ValueError("At least one student IA number must be selected")
-        if len(cleaned) > 200:
-            raise ValueError("At most 200 students can be confirmed in one bulk request")
-        return cleaned
-
-
 class GroupDirectoryIn(BaseModel):
     board: str
     class_grade: str
@@ -530,141 +499,13 @@ async def prerecord_parent_whatsapp_consent(body: PreRecordWhatsAppConsentIn):
     }
 
 
-@ui_router.post("/students/bulk-whatsapp-consent", dependencies=[Depends(require_role("admin", "counselor"))])
-async def bulk_record_student_whatsapp_consent(body: BulkWhatsAppConsentIn):
-    """
-    Confirm parent WhatsApp consent in bulk for eligible post-cutover students and
-    automatically dispatch held DocuMind payment PDFs (plus active group invite if configured).
-    Strictly preserves opt-outs, duplicate prevention, and historical student protection.
-    """
-    from services.payment_first_sync_service import (
-        dispatch_pending_whatsapp_after_consent,
-        is_historical_phone,
-        is_historical_student,
-    )
-
-    try:
-        parsed_dt = datetime.fromisoformat(body.consent_date.replace("Z", "+00:00"))
-        if parsed_dt.tzinfo is None:
-            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Invalid consent_date format; use YYYY-MM-DD.") from exc
-
-    results: list[dict] = []
-    confirmed_ias: list[str] = []
-    counts = {
-        "requested": len(body.ia_numbers),
-        "confirmed": 0,
-        "dispatched": 0,
-        "skipped_opted_out": 0,
-        "blocked_historical": 0,
-        "not_found": 0,
-    }
-
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            for ia_number in body.ia_numbers:
-                if is_historical_student(ia_number):
-                    counts["blocked_historical"] += 1
-                    results.append({"ia_number": ia_number, "status": "blocked_historical_student"})
-                    continue
-
-                cur.execute(
-                    "SELECT ia_number, parent_phone, demo_run_id, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1",
-                    (ia_number,),
-                )
-                stu = cur.fetchone()
-                if not stu or stu.get("demo_run_id") is not None:
-                    counts["not_found"] += 1
-                    results.append({"ia_number": ia_number, "status": "not_found"})
-                    continue
-                if stu.get("is_archived"):
-                    results.append({"ia_number": ia_number, "status": "skipped_archived"})
-                    continue
-
-                if is_historical_phone(stu["parent_phone"]):
-                    counts["blocked_historical"] += 1
-                    results.append({"ia_number": ia_number, "status": "blocked_historical_student"})
-                    continue
-
-                try:
-                    norm_phone = normalize_indian_phone(stu["parent_phone"])
-                except ValueError:
-                    norm_phone = str(stu["parent_phone"]).strip()
-
-                cur.execute(
-                    """
-                    SELECT consent_granted, opt_out
-                    FROM whatsapp_consent_records
-                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
-                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
-                    LIMIT 1
-                    """,
-                    (norm_phone,),
-                )
-                existing_rec = cur.fetchone()
-                if existing_rec and existing_rec.get("opt_out"):
-                    cur.execute(
-                        "UPDATE students SET whatsapp_consent = FALSE, updated_at = NOW() WHERE ia_number = %s",
-                        (ia_number,),
-                    )
-                    counts["skipped_opted_out"] += 1
-                    results.append(
-                        {
-                            "ia_number": ia_number,
-                            "status": "skipped_opted_out",
-                            "detail": "Parent opted out; preserved opt-out without sending.",
-                        }
-                    )
-                    continue
-
-                cur.execute(
-                    """
-                    INSERT INTO whatsapp_consent_records (
-                        phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (phone) DO UPDATE SET
-                        consent_granted = EXCLUDED.consent_granted,
-                        opt_out = EXCLUDED.opt_out,
-                        consent_source = EXCLUDED.consent_source,
-                        consent_timestamp = EXCLUDED.consent_timestamp,
-                        updated_at = NOW()
-                    """,
-                    (
-                        norm_phone,
-                        body.consent_granted,
-                        not body.consent_granted,
-                        body.consent_source,
-                        parsed_dt,
-                    ),
-                )
-                cur.execute(
-                    "UPDATE students SET whatsapp_consent = %s, updated_at = NOW() WHERE ia_number = %s",
-                    (body.consent_granted, ia_number),
-                )
-                counts["confirmed"] += 1
-                confirmed_ias.append(ia_number)
-
-    for ia_number in confirmed_ias:
-        dispatch_res = None
-        if body.consent_granted:
-            dispatch_res = await dispatch_pending_whatsapp_after_consent(ia_number)
-            if dispatch_res and dispatch_res.get("status") == "dispatched":
-                counts["dispatched"] += 1
-        results.append(
-            {
-                "ia_number": ia_number,
-                "status": "confirmed" if body.consent_granted else "revoked",
-                "post_consent_dispatch": dispatch_res,
-            }
-        )
-
-    return {**counts, "results": results}
-
-
-@ui_router.post("/students/{ia_number}/whatsapp-consent", dependencies=[Depends(require_role("admin"))])
-async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentIn):
+@ui_router.post("/students/{ia_number}/whatsapp-consent")
+async def record_student_whatsapp_consent(
+    ia_number: str,
+    body: WhatsAppConsentIn,
+    user: dict = Depends(require_role("admin")),
+):
+    from api.routes import _write_audit
     from services.payment_first_sync_service import (
         dispatch_pending_whatsapp_after_consent,
         is_historical_student,
@@ -683,6 +524,7 @@ async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentI
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid consent_date format; use YYYY-MM-DD.") from exc
 
+    actor = str(user.get("username") or "admin")
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT ia_number, parent_phone, COALESCE(is_archived, FALSE) AS is_archived FROM students WHERE ia_number = %s LIMIT 1", (ia_number,))
@@ -724,6 +566,36 @@ async def record_student_whatsapp_consent(ia_number: str, body: WhatsAppConsentI
                 "UPDATE students SET whatsapp_consent = %s, updated_at = NOW() WHERE ia_number = %s",
                 (body.consent_granted, ia_number),
             )
+            if not body.consent_granted:
+                cur.execute(
+                    """
+                    UPDATE whatsapp_outbox
+                    SET status = 'skipped_opted_out',
+                        next_retry_at = NULL,
+                        updated_at = NOW()
+                    WHERE ia_number = %s
+                      AND status NOT IN ('sent', 'mock_sent', 'api_accepted', 'delivered', 'read', 'duplicate_prevented', 'cancelled_student_removed')
+                    """,
+                    (ia_number,),
+                )
+                cur.execute(
+                    """
+                    UPDATE whatsapp_group_invite_log
+                    SET status = 'cancelled_permission_declined',
+                        reason = %s
+                    WHERE ia_number = %s
+                      AND status NOT IN ('sent', 'mock_sent', 'api_accepted', 'cancelled_student_removed')
+                    """,
+                    (f"Permission declined/withdrawn ({body.consent_source})", ia_number),
+                )
+
+    _write_audit(
+        actor,
+        str(user.get("role") or "admin"),
+        "whatsapp_consent_granted" if body.consent_granted else "whatsapp_permission_declined_or_withdrawn",
+        ia_number,
+        details={"consent_source": body.consent_source, "consent_date": body.consent_date},
+    )
 
     dispatch_res = None
     if body.consent_granted:

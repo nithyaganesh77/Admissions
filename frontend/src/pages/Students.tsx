@@ -4,8 +4,6 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Copy,
-  MessageSquare,
   RefreshCw,
   RotateCcw,
   Search,
@@ -15,9 +13,6 @@ import {
 import { apiFetch, formatDateIN, formatINR } from '../api';
 import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser, StudentRow } from '../types';
-
-const PARENT_OPT_IN_LINK =
-  'https://wa.me/919500083934?text=I%20consent%20to%20receive%20Intellekt%20Academy%20fee%20acknowledgements%20and%20class%20updates%20on%20WhatsApp';
 
 interface StudentsProps {
   user: AuthUser;
@@ -37,16 +32,10 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [archivedView, setArchivedView] = useState<'active' | 'archived'>('active');
   const [archivedCount, setArchivedCount] = useState(0);
   const [academicYear, setAcademicYear] = useState('All');
-  const [pendingConsentCount, setPendingConsentCount] = useState(0);
-  const [selectedIas, setSelectedIas] = useState<string[]>([]);
-  const [bulkSource, setBulkSource] = useState('Written Admission Form');
-  const [bulkDate, setBulkDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkMsg, setBulkMsg] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<{ mode: 'remove' | 'restore'; student: StudentRow } | null>(null);
   const [archiveReason, setArchiveReason] = useState('Removed by administrator');
   const [archiveBusy, setArchiveBusy] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
   const [filterOpts, setFilterOpts] = useState<{ boards: string[]; classes: string[]; academic_years: string[] }>({
     boards: [],
     classes: [],
@@ -55,7 +44,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const canManageConsent = user.role === 'admin' || user.role === 'counselor';
   const isAdmin = user.role === 'admin';
 
   const load = async (targetPage = page, silent = false) => {
@@ -78,18 +66,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       const nextItems: StudentRow[] = res.items || [];
       setItems(nextItems);
       setTotal(res.total || 0);
-      setPendingConsentCount(res.pending_consent_count || 0);
       setArchivedCount(res.archived_count || 0);
-      if (silent) {
-        const selectableSet = new Set(
-          nextItems
-            .filter((s) => !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent)
-            .map((s) => s.ia_number)
-        );
-        setSelectedIas((prev) => prev.filter((id) => selectableSet.has(id)));
-      } else {
-        setSelectedIas([]);
-      }
       if (res.filters) setFilterOpts(res.filters);
       setError(null);
     } catch (err: any) {
@@ -107,10 +84,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   }, [board, classGrade, paymentStatus, consentStatus, academicYear, archivedView]);
 
   useAutoRefresh(() => load(page, true), 15000, Boolean(user?.token));
-
-  const selectablePending = items.filter(
-    (s) => !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent
-  );
 
   const handleConfirmArchiveAction = async () => {
     if (!confirmTarget) return;
@@ -137,58 +110,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       setError(err?.message || 'Failed to update student archive status.');
     } finally {
       setArchiveBusy(false);
-    }
-  };
-
-  const handleCopyOptInLink = async () => {
-    try {
-      await navigator.clipboard.writeText(PARENT_OPT_IN_LINK);
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 2500);
-    } catch {
-      setCopiedLink(false);
-    }
-  };
-
-  const toggleSelect = (iaNumber: string) => {
-    setSelectedIas((prev) =>
-      prev.includes(iaNumber) ? prev.filter((id) => id !== iaNumber) : [...prev, iaNumber]
-    );
-  };
-
-  const toggleSelectAllPending = () => {
-    const pendingIds = selectablePending.map((s) => s.ia_number);
-    const allSelected = pendingIds.length > 0 && pendingIds.every((id) => selectedIas.includes(id));
-    setSelectedIas(allSelected ? [] : pendingIds);
-  };
-
-  const runBulkConsent = async (targetIds: string[]) => {
-    if (!targetIds.length || !bulkSource.trim() || !bulkDate) return;
-    setBulkSaving(true);
-    setBulkMsg(null);
-    setError(null);
-    try {
-      const res = await apiFetch('/students/bulk-whatsapp-consent', user.token, {
-        method: 'POST',
-        body: JSON.stringify({
-          ia_numbers: targetIds,
-          consent_granted: true,
-          consent_date: bulkDate,
-          consent_source: bulkSource.trim(),
-        }),
-      });
-      const parts = [
-        `Confirmed ${res.confirmed || 0} student(s)`,
-        `dispatched ${res.dispatched || 0} pending payment PDF(s)`,
-      ];
-      if (res.skipped_opted_out > 0) parts.push(`skipped ${res.skipped_opted_out} opted-out`);
-      if (res.blocked_historical > 0) parts.push(`blocked ${res.blocked_historical} historical`);
-      setBulkMsg(parts.join(' · '));
-      await load(page);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to confirm WhatsApp consent.');
-    } finally {
-      setBulkSaving(false);
     }
   };
 
@@ -249,25 +170,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
           </button>
         </div>
       </div>
-
-      {/* Automatic Parent WhatsApp Opt-In Bar */}
-      {archivedView === 'active' && (
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
-          <div className="text-emerald-950">
-            <span className="font-semibold">Automatic Parent WhatsApp Opt-In:</span> Ask parents at admission to message{' '}
-            <span className="font-mono font-semibold">CONSENT</span> or <span className="font-mono font-semibold">YES</span> to{' '}
-            <span className="font-semibold">+91 95000 83934</span> from their WhatsApp — consent syncs and PDFs send automatically.
-          </div>
-          <button
-            type="button"
-            onClick={handleCopyOptInLink}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-800 font-semibold shrink-0 self-start sm:self-auto"
-          >
-            <Copy className="h-3.5 w-3.5" />
-            {copiedLink ? 'Copied Opt-In Link' : 'Copy Parent Opt-In Link'}
-          </button>
-        </div>
-      )}
 
       {/* Search & Filters */}
       <form
@@ -350,68 +252,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
         </div>
       </form>
 
-      {canManageConsent && (pendingConsentCount > 0 || selectedIas.length > 0) && (
-        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div className="space-y-0.5">
-            <div className="text-xs sm:text-sm font-semibold text-indigo-950 flex items-center gap-1.5">
-              <MessageSquare className="h-4 w-4 text-indigo-600" />
-              {pendingConsentCount} paid student(s) awaiting WhatsApp consent confirmation
-            </div>
-            <div className="text-xs text-indigo-800">
-              Confirm in-person parent consent once here to immediately send held payment PDFs without opening individual profiles.
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {pendingConsentCount > 0 && consentStatus !== 'pending' && (
-              <button
-                type="button"
-                onClick={() => setConsentStatus('pending')}
-                className="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold"
-              >
-                Show Pending ({pendingConsentCount})
-              </button>
-            )}
-            {selectablePending.length > 0 && (
-              <button
-                type="button"
-                onClick={toggleSelectAllPending}
-                className="px-2.5 py-1.5 rounded-lg bg-white border border-indigo-300 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold"
-              >
-                {selectablePending.every((s) => selectedIas.includes(s.ia_number))
-                  ? 'Clear Selection'
-                  : `Select All Pending (${selectablePending.length})`}
-              </button>
-            )}
-            <input
-              type="text"
-              value={bulkSource}
-              onChange={(e) => setBulkSource(e.target.value)}
-              aria-label="Bulk consent source"
-              placeholder="Consent source"
-              className="px-2.5 py-1.5 text-xs border border-indigo-200 rounded-lg bg-white w-44"
-            />
-            <input
-              type="date"
-              value={bulkDate}
-              onChange={(e) => setBulkDate(e.target.value)}
-              aria-label="Bulk consent date"
-              className="px-2.5 py-1.5 text-xs border border-indigo-200 rounded-lg bg-white"
-            />
-            <button
-              type="button"
-              disabled={bulkSaving || selectedIas.length === 0}
-              onClick={() => runBulkConsent(selectedIas)}
-              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold"
-            >
-              {bulkSaving
-                ? 'Confirming...'
-                : `Confirm Consent & Send PDFs (${selectedIas.length})`}
-            </button>
-          </div>
-        </div>
-      )}
-
       {bulkMsg && (
         <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-800 flex items-center gap-2">
           <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
@@ -429,21 +269,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                {canManageConsent && (
-                  <th className="pl-4 pr-2 py-3 w-8">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all pending consent students"
-                      checked={
-                        selectablePending.length > 0 &&
-                        selectablePending.every((s) => selectedIas.includes(s.ia_number))
-                      }
-                      disabled={selectablePending.length === 0}
-                      onChange={toggleSelectAllPending}
-                      className="rounded border-slate-300 text-indigo-600"
-                    />
-                  </th>
-                )}
                 <th className="px-4 py-3">Roll No</th>
                 <th className="px-4 py-3">Student</th>
                 <th className="px-4 py-3">Board / Class / Subjects</th>
@@ -457,38 +282,23 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
             <tbody className="divide-y divide-slate-100 text-sm">
               {loading ? (
                 <tr>
-                  <td colSpan={canManageConsent ? (isAdmin ? 9 : 8) : (isAdmin ? 8 : 7)} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={isAdmin ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
                     Loading students...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={canManageConsent ? (isAdmin ? 9 : 8) : (isAdmin ? 8 : 7)} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={isAdmin ? 8 : 7} className="px-4 py-10 text-center text-xs text-slate-500">
                     {archivedView === 'archived' ? 'No removed students found.' : 'No matching students found.'}
                   </td>
                 </tr>
               ) : (
-                items.map((s) => {
-                  const isEligibleForConsentConfirm =
-                    !s.is_historical_student && !s.is_archived && !s.whatsapp_opt_out && !s.whatsapp_consent;
-                  return (
+                items.map((s) => (
                   <tr
                     key={s.ia_number}
                     onClick={() => onSelectStudent(s.ia_number)}
                     className="hover:bg-indigo-50/40 cursor-pointer transition-colors"
                   >
-                    {canManageConsent && (
-                      <td className="pl-4 pr-2 py-3" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${s.student_name}`}
-                          disabled={!isEligibleForConsentConfirm}
-                          checked={selectedIas.includes(s.ia_number)}
-                          onChange={() => toggleSelect(s.ia_number)}
-                          className="rounded border-slate-300 text-indigo-600 disabled:opacity-30"
-                        />
-                      </td>
-                    )}
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-indigo-700 whitespace-nowrap">
                       <div>{s.ia_number}</div>
                       <span
@@ -563,27 +373,12 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                           </span>
                         ) : s.whatsapp_consent ? (
                           <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
-                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Consented'}
+                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Eligible'}
                           </span>
                         ) : (
-                          <>
-                            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-medium">
-                              Consent Pending
-                            </span>
-                            {canManageConsent && !s.is_historical_student && (
-                              <button
-                                type="button"
-                                disabled={bulkSaving}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  runBulkConsent([s.ia_number]);
-                                }}
-                                className="px-2 py-0.5 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold"
-                              >
-                                Confirm & Send PDF
-                              </button>
-                            )}
-                          </>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-medium">
+                            Awaiting Consent Eligibility
+                          </span>
                         )}
                         {s.whatsapp_group_invite_status === 'pending_group_configuration' ? (
                           <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium">
@@ -625,8 +420,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                       </td>
                     )}
                   </tr>
-                  );
-                })
+                ))
               )}
             </tbody>
           </table>

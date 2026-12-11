@@ -349,1108 +349,6 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
                 )
 
 
-def test_parent_inbound_whatsapp_opt_in_auto_dispatch_and_stop_preservation(monkeypatch):
-    """
-    Verify parent-initiated WhatsApp opt-in via signed Meta webhook:
-    - Casual chat ('HELLO') never grants consent
-    - Pre-admission or post-payment opt-in ('I consent to receive Intellekt Academy fee updates')
-      synchronizes consent and automatically dispatches held payment PDF without manual dashboard intervention
-    - 'STOP' withdraws consent (opt_out=True) and casual 'YES' never overrides opt-out
-    - Historical phone inbound opt-in is ignored
-    """
-    import hashlib
-    import hmac
-    import json
-    from integrations.documind import DocuMindClient
-    from integrations.google_contacts import GoogleContactsClient
-    from integrations.whatsapp import WhatsAppClient
-
-    tag = uuid.uuid4().hex[:6].upper()
-    stu_roll = f"IA-OPTIN-{tag}"
-    raw10 = f"91{str(uuid.uuid4().int)[:8]}"
-    stu_phone = f"+91{raw10}"
-    wa_from = f"91{raw10}"
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_app_secret", "test-meta-secret-optin")
-
-    wa_sends: list[dict] = []
-
-    async def fake_download_pdf(self, doc_id: str, fallback_student=None) -> bytes:
-        return b"%PDF-1.4\n%optin-test\n%%EOF"
-
-    async def fake_sync_contact(self, **kwargs):
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                    VALUES (%s, %s, %s, 'Saved (Test)', NOW())
-                    ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                    """,
-                    (kwargs["raw_phone"], kwargs["name"], f"people/opt-{tag}"),
-                )
-        return {"status": "Saved (Test)", "resource_name": f"people/opt-{tag}"}
-
-    orig_send = WhatsAppClient.send_template_message
-
-    async def spy_send(self, *, to_phone, template_name, body_params, **kwargs):
-        res = await orig_send(
-            self,
-            to_phone=to_phone,
-            template_name=template_name,
-            body_params=body_params,
-            **kwargs,
-        )
-        if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
-            wa_sends.append({"phone": to_phone, "template_name": template_name, "status": res.get("status")})
-        return res
-
-    monkeypatch.setattr(DocuMindClient, "download_document_pdf", fake_download_pdf)
-    monkeypatch.setattr(GoogleContactsClient, "sync_contact", fake_sync_contact)
-    monkeypatch.setattr(WhatsAppClient, "send_template_message", spy_send)
-
-    def _post_meta(msg_id: str, from_digits: str, body_text: str):
-        payload = {
-            "entry": [
-                {
-                    "changes": [
-                        {
-                            "value": {
-                                "messages": [
-                                    {
-                                        "id": msg_id,
-                                        "from": from_digits,
-                                        "type": "text",
-                                        "text": {"body": body_text},
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ]
-        }
-        raw = json.dumps(payload).encode("utf-8")
-        sig = "sha256=" + hmac.new(b"test-meta-secret-optin", raw, hashlib.sha256).hexdigest()
-        return client.post("/webhooks/whatsapp", content=raw, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
-
-    created_ev_keys = []
-    try:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'OptIn Student', 'OptIn Parent', %s, '10', 'CBSE',
-                            '{"Mathematics"}', '26-27', 20000, 20000, 5000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (stu_roll, stu_phone, f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-                stu_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (stu_id, stu_roll, f"FEE-ACK-{tag}-1", f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-
-        # 1. Casual greeting must NOT grant consent
-        m0 = f"wamid.hello.{tag}"
-        created_ev_keys.append(f"msg:{m0}")
-        r0 = _post_meta(m0, wa_from, "HELLO")
-        assert r0.status_code == 200
-        assert r0.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == 0
-
-        # 2. Parent sends affirmative admission WhatsApp consent -> auto-sync & auto-dispatch PDF!
-        m1 = f"wamid.optin.{tag}"
-        created_ev_keys.append(f"msg:{m1}")
-        r1 = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1.status_code == 200
-        b1 = r1.json()
-        assert b1["opt_ins_processed"] == 1
-        assert any(d["ia_number"] == stu_roll and d["status"] == "dispatched" for d in b1["dispatched_students"])
-        assert any(w["phone"] == stu_phone and w["template_name"] == "payment_acknowledgement" for w in wa_sends)
-        sends_after_optin = len(wa_sends)
-
-        # Duplicate webhook event replay must not send again
-        r1_dup = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1_dup.status_code == 200
-        assert r1_dup.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == sends_after_optin
-
-        # 3. Parent sends STOP -> opt-out recorded and student whatsapp_consent becomes FALSE
-        m2 = f"wamid.stop.{tag}"
-        created_ev_keys.append(f"msg:{m2}")
-        r2 = _post_meta(m2, wa_from, "STOP")
-        assert r2.status_code == 200
-        assert r2.json()["opt_outs_processed"] == 1
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT whatsapp_consent FROM students WHERE ia_number = %s", (stu_roll,))
-                assert cur.fetchone()["whatsapp_consent"] is False
-
-        # Casual 'YES' after STOP must NOT override opt_out=TRUE
-        m3 = f"wamid.yes.{tag}"
-        created_ev_keys.append(f"msg:{m3}")
-        r3 = _post_meta(m3, wa_from, "YES")
-        assert r3.status_code == 200
-        assert r3.json()["opt_ins_processed"] == 0
-
-        # 4. Historical phone opt-in must be ignored cleanly
-        m4 = f"wamid.hist.{tag}"
-        created_ev_keys.append(f"msg:{m4}")
-        r4 = _post_meta(m4, "917584212364", "CONSENT")
-        assert r4.status_code == 200
-        assert r4.json()["opt_ins_processed"] == 0
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                for ek in created_ev_keys:
-                    cur.execute("DELETE FROM whatsapp_webhook_events WHERE event_key = %s", (ek,))
-                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM payments WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM students WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (stu_phone,))
-                cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (stu_phone,))
-
-
-def test_remove_and_restore_student_stops_poll_and_preserves_history(monkeypatch):
-    """
-    Verify admin-only soft-delete/removal and restoration of post-cutover students:
-    - Non-admins (counselor, accountant) receive 403
-    - Historical baseline students cannot be removed (403)
-    - Removal hides student from Overview, Students, Payments, Receipts, cancels pending jobs/queues/outbox,
-      preserves payments/receipts/contacts/audit logs, and blocks future GenieCampus polls/automations
-    - Restore returns student to active views without triggering duplicate sends
-    """
-    import asyncio
-    from integrations.documind import DocuMindClient
-    from integrations.whatsapp import WhatsAppClient
-    from services.billing_queue_service import retry_due_billing_items
-    from services.payment_first_sync_service import reconcile_and_retry_whatsapp_outbox
-
-    tag = uuid.uuid4().hex[:6].upper()
-    rem_roll = f"IA-REM-{tag}"
-    rem_fid = 99987000 + int(uuid.uuid4().int % 8000)
-    rem_phone = f"+9197{str(uuid.uuid4().int)[:8]}"
-    tx_ref = f"FEE-ACK-{rem_fid}-0-TO-5000"
-
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM payment_first_sync_state WHERE id = 1")
-            orig_sync = cur.fetchone()
-            cur.execute(
-                """
-                INSERT INTO students (
-                    ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                    subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                    documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                )
-                VALUES (%s, 'Removable Student', 'Parent Rem', %s, '10', 'CBSE',
-                        '{"Physics"}', '26-27', 20000, 20000, 5000,
-                        %s, %s, TRUE, FALSE, NULL)
-                RETURNING id
-                """,
-                (rem_roll, rem_phone, f"doc-rem-{tag}", f"IA-ACK-{tag}-REM"),
-            )
-            stu_id = cur.fetchone()["id"]
-            cur.execute(
-                """
-                INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                """,
-                (stu_id, rem_roll, tx_ref, f"doc-rem-{tag}", f"IA-ACK-{tag}-REM"),
-            )
-            cur.execute(
-                """
-                INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                VALUES (%s, 'Removable Student CBSE 10P 26-27', %s, 'Saved to Google Contacts', NOW())
-                ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                """,
-                (rem_phone, f"people/rem-{tag}"),
-            )
-            cur.execute(
-                """
-                INSERT INTO automation_jobs (job_type, idempotency_key, ia_number, payload, status)
-                VALUES ('post_receipt_onboarding', %s, %s, '{}'::jsonb, 'pending')
-                """,
-                (f"job-rem-{tag}", rem_roll),
-            )
-            cur.execute(
-                """
-                INSERT INTO billing_queue (student_id, ia_number, customer_name, customer_phone, amount_paid, agreed_fee, balance_fee, total_terms, status, transaction_ref)
-                VALUES (%s, %s, 'Parent Rem', %s, 5000, 20000, 15000, 3, 'Pending Retry', %s)
-                """,
-                (stu_id, rem_roll, rem_phone, f"BQ-REM-{tag}"),
-            )
-            cur.execute(
-                """
-                INSERT INTO whatsapp_outbox (idempotency_key, ia_number, masked_phone, template_name, body_params, status)
-                VALUES (%s, %s, '+91******9999', 'payment_acknowledgement', '[]'::jsonb, 'failed')
-                """,
-                (f"wa-ack:{rem_roll}:{tx_ref}", rem_roll),
-            )
-            cur.execute(
-                """
-                INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason)
-                VALUES (%s, 'cbse|10|p|26-27', 'pending_group_configuration', 'waiting')
-                """,
-                (rem_roll,),
-            )
-
-    class _FakeCursor:
-        def __init__(self):
-            self._rows = []
-
-        def execute(self, sql, params=None):
-            if "FROM public.students s" in sql and "JOIN public.fees f" in sql:
-                # Simulate GenieCampus showing a NEW higher fee_paid=12000 for removed student
-                self._rows = [
-                    (
-                        rem_fid, rem_roll, 20000, 12000, None,
-                        "Removable Student", "10", "CBSE", rem_phone, "Parent Rem", None,
-                        "Regular Batch", "2026", "2027",
-                    ),
-                ]
-            elif "FROM public.student_subjects" in sql:
-                self._rows = [("Physics",)]
-            else:
-                self._rows = []
-
-        def fetchall(self):
-            return self._rows
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    class _FakeConn:
-        def cursor(self):
-            return _FakeCursor()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
-    monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", rem_roll)
-
-    try:
-        # 1. Non-admin cannot remove; historical student cannot be removed
-        coun_tok = create_access_token("coun1", "counselor")
-        assert client.post(f"/api/v1/students/{rem_roll}/remove", headers={"Authorization": f"Bearer {coun_tok}"}).status_code == 403
-        assert client.post("/api/v1/students/IA100/remove", headers=_admin_hdr()).status_code == 403
-
-        # 2. Admin removes student -> cancels pending automation, hides from active dashboard, preserves history
-        r_rem = client.post(
-            f"/api/v1/students/{rem_roll}/remove",
-            headers=_admin_hdr(),
-            json={"reason": "Duplicate test entry"},
-        )
-        assert r_rem.status_code == 200
-        rem_body = r_rem.json()
-        assert rem_body["is_archived"] is True
-        assert rem_body["cancelled_jobs"] >= 1
-        assert rem_body["cancelled_billing"] >= 1
-        assert rem_body["cancelled_outbox"] >= 1
-
-        # Active list excludes removed student; archived view includes it
-        r_act = client.get(f"/api/v1/students?q={rem_roll}", headers=_admin_hdr())
-        assert r_act.status_code == 200
-        assert not any(s["ia_number"] == rem_roll for s in r_act.json()["items"])
-        assert r_act.json()["archived_count"] >= 1
-
-        r_arch = client.get(f"/api/v1/students?archived=archived&q={rem_roll}", headers=_admin_hdr())
-        assert r_arch.status_code == 200
-        assert any(s["ia_number"] == rem_roll and s["is_archived"] is True for s in r_arch.json()["items"])
-
-        assert not any(p["ia_number"] == rem_roll for p in client.get("/api/v1/payments", headers=_admin_hdr()).json()["items"])
-        assert not any(i["ia_number"] == rem_roll for i in client.get("/api/v1/receipts", headers=_admin_hdr()).json()["receipts"])
-
-        # Preserved DB records: payments, google_contacts_sync, cancelled statuses, and audit_logs
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["cnt"] == 1
-                cur.execute("SELECT sync_status FROM google_contacts_sync WHERE phone = %s", (rem_phone,))
-                assert cur.fetchone()["sync_status"] == "Saved to Google Contacts"
-                cur.execute("SELECT status FROM automation_jobs WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "cancelled"
-                cur.execute("SELECT status FROM billing_queue WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "Cancelled"
-                cur.execute("SELECT status FROM whatsapp_outbox WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "cancelled_student_removed"
-                cur.execute("SELECT action FROM audit_logs WHERE resource = %s AND action = 'student_removed'", (rem_roll,))
-                assert cur.fetchone() is not None
-
-        # 3. GenieCampus polling & background retries MUST skip the removed student completely
-        sync_res = asyncio.run(
-            sync_confirmed_payments(
-                conn_factory=lambda: _FakeConn(),
-                documind_client=DocuMindClient(),
-                whatsapp_client=WhatsAppClient(),
-            )
-        )
-        assert sync_res["new_payments"] == 0
-        assert sync_res["skipped_archived"] == 1
-
-        assert asyncio.run(dispatch_pending_whatsapp_after_consent(rem_roll))["status"] == "skipped_student_archived"
-        assert asyncio.run(retry_due_billing_items())["processed"] == 0
-        wa_retry = asyncio.run(reconcile_and_retry_whatsapp_outbox())
-        assert not any(r.get("ia_number") == rem_roll for r in wa_retry.get("results", []))
-
-        # 4. Restore student -> reappears in active dashboard without duplicating records
-        r_res = client.post(f"/api/v1/students/{rem_roll}/restore", headers=_admin_hdr())
-        assert r_res.status_code == 200 and r_res.json()["is_archived"] is False
-        r_act2 = client.get(f"/api/v1/students?q={rem_roll}", headers=_admin_hdr())
-        assert any(s["ia_number"] == rem_roll and s["is_archived"] is False for s in r_act2.json()["items"])
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["cnt"] == 1
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM audit_logs WHERE resource = %s", (rem_roll,))
-                cur.execute("DELETE FROM automation_logs WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM automation_jobs WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM billing_queue WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM payment_first_fee_seen WHERE roll_no = %s", (rem_roll,))
-                cur.execute("DELETE FROM payments WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM students WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (rem_phone,))
-                cur.execute(
-                    """
-                    UPDATE payment_first_sync_state
-                    SET last_synced_fee_id = %s,
-                        last_synced_payment_id = %s,
-                        last_run_at = %s,
-                        last_status = %s,
-                        synced_count = %s
-                    WHERE id = 1
-                    """,
-                    (
-                        orig_sync["last_synced_fee_id"],
-                        orig_sync["last_synced_payment_id"],
-                        orig_sync["last_run_at"],
-                        orig_sync["last_status"],
-                        orig_sync["synced_count"],
-                    ),
-                )
-
-
-def test_parent_inbound_whatsapp_opt_in_auto_dispatch_and_stop_preservation(monkeypatch):
-    """
-    Verify parent-initiated WhatsApp opt-in via signed Meta webhook:
-    - Casual chat ('HELLO') never grants consent
-    - Pre-admission or post-payment opt-in ('I consent to receive Intellekt Academy fee updates')
-      synchronizes consent and automatically dispatches held payment PDF without manual dashboard intervention
-    - 'STOP' withdraws consent (opt_out=True) and casual 'YES' never overrides opt-out
-    - Historical phone inbound opt-in is ignored
-    """
-    import hashlib
-    import hmac
-    import json
-    from integrations.documind import DocuMindClient
-    from integrations.google_contacts import GoogleContactsClient
-    from integrations.whatsapp import WhatsAppClient
-
-    tag = uuid.uuid4().hex[:6].upper()
-    stu_roll = f"IA-OPTIN-{tag}"
-    raw10 = f"91{str(uuid.uuid4().int)[:8]}"
-    stu_phone = f"+91{raw10}"
-    wa_from = f"91{raw10}"
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_app_secret", "test-meta-secret-optin")
-
-    wa_sends: list[dict] = []
-
-    async def fake_download_pdf(self, doc_id: str, fallback_student=None) -> bytes:
-        return b"%PDF-1.4\n%optin-test\n%%EOF"
-
-    async def fake_sync_contact(self, **kwargs):
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                    VALUES (%s, %s, %s, 'Saved (Test)', NOW())
-                    ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                    """,
-                    (kwargs["raw_phone"], kwargs["name"], f"people/opt-{tag}"),
-                )
-        return {"status": "Saved (Test)", "resource_name": f"people/opt-{tag}"}
-
-    orig_send = WhatsAppClient.send_template_message
-
-    async def spy_send(self, *, to_phone, template_name, body_params, **kwargs):
-        res = await orig_send(
-            self,
-            to_phone=to_phone,
-            template_name=template_name,
-            body_params=body_params,
-            **kwargs,
-        )
-        if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
-            wa_sends.append({"phone": to_phone, "template_name": template_name, "status": res.get("status")})
-        return res
-
-    monkeypatch.setattr(DocuMindClient, "download_document_pdf", fake_download_pdf)
-    monkeypatch.setattr(GoogleContactsClient, "sync_contact", fake_sync_contact)
-    monkeypatch.setattr(WhatsAppClient, "send_template_message", spy_send)
-
-    def _post_meta(msg_id: str, from_digits: str, body_text: str):
-        payload = {
-            "entry": [
-                {
-                    "changes": [
-                        {
-                            "value": {
-                                "messages": [
-                                    {
-                                        "id": msg_id,
-                                        "from": from_digits,
-                                        "type": "text",
-                                        "text": {"body": body_text},
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ]
-        }
-        raw = json.dumps(payload).encode("utf-8")
-        sig = "sha256=" + hmac.new(b"test-meta-secret-optin", raw, hashlib.sha256).hexdigest()
-        return client.post("/webhooks/whatsapp", content=raw, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
-
-    created_ev_keys = []
-    try:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'OptIn Student', 'OptIn Parent', %s, '10', 'CBSE',
-                            '{"Mathematics"}', '26-27', 20000, 20000, 5000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (stu_roll, stu_phone, f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-                stu_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (stu_id, stu_roll, f"FEE-ACK-{tag}-1", f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-
-        # 1. Casual greeting must NOT grant consent
-        m0 = f"wamid.hello.{tag}"
-        created_ev_keys.append(f"msg:{m0}")
-        r0 = _post_meta(m0, wa_from, "HELLO")
-        assert r0.status_code == 200
-        assert r0.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == 0
-
-        # 2. Parent sends affirmative admission WhatsApp consent -> auto-sync & auto-dispatch PDF!
-        m1 = f"wamid.optin.{tag}"
-        created_ev_keys.append(f"msg:{m1}")
-        r1 = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1.status_code == 200
-        b1 = r1.json()
-        assert b1["opt_ins_processed"] == 1
-        assert any(d["ia_number"] == stu_roll and d["status"] == "dispatched" for d in b1["dispatched_students"])
-        assert any(w["phone"] == stu_phone and w["template_name"] == "payment_acknowledgement" for w in wa_sends)
-        sends_after_optin = len(wa_sends)
-
-        # Duplicate webhook event replay must not send again
-        r1_dup = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1_dup.status_code == 200
-        assert r1_dup.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == sends_after_optin
-
-        # 3. Parent sends STOP -> opt-out recorded and student whatsapp_consent becomes FALSE
-        m2 = f"wamid.stop.{tag}"
-        created_ev_keys.append(f"msg:{m2}")
-        r2 = _post_meta(m2, wa_from, "STOP")
-        assert r2.status_code == 200
-        assert r2.json()["opt_outs_processed"] == 1
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT whatsapp_consent FROM students WHERE ia_number = %s", (stu_roll,))
-                assert cur.fetchone()["whatsapp_consent"] is False
-
-        # Casual 'YES' after STOP must NOT override opt_out=TRUE
-        m3 = f"wamid.yes.{tag}"
-        created_ev_keys.append(f"msg:{m3}")
-        r3 = _post_meta(m3, wa_from, "YES")
-        assert r3.status_code == 200
-        assert r3.json()["opt_ins_processed"] == 0
-
-        # 4. Historical phone opt-in must be ignored cleanly
-        m4 = f"wamid.hist.{tag}"
-        created_ev_keys.append(f"msg:{m4}")
-        r4 = _post_meta(m4, "917584212364", "CONSENT")
-        assert r4.status_code == 200
-        assert r4.json()["opt_ins_processed"] == 0
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                for ek in created_ev_keys:
-                    cur.execute("DELETE FROM whatsapp_webhook_events WHERE event_key = %s", (ek,))
-                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM payments WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM students WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (stu_phone,))
-                cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (stu_phone,))
-
-
-def test_remove_and_restore_student_stops_poll_and_preserves_history(monkeypatch):
-    """
-    Verify admin-only soft-delete/removal and restoration of post-cutover students:
-    - Non-admins (counselor, accountant) receive 403
-    - Historical baseline students cannot be removed (403)
-    - Removal hides student from Overview, Students, Payments, Receipts, cancels pending jobs/queues/outbox,
-      preserves payments/receipts/contacts/audit logs, and blocks future GenieCampus polls/automations
-    - Restore returns student to active views without triggering duplicate sends
-    """
-    import asyncio
-    from integrations.documind import DocuMindClient
-    from integrations.whatsapp import WhatsAppClient
-    from services.billing_queue_service import retry_due_billing_items
-    from services.payment_first_sync_service import reconcile_and_retry_whatsapp_outbox
-
-    tag = uuid.uuid4().hex[:6].upper()
-    rem_roll = f"IA-REM-{tag}"
-    rem_fid = 99987000 + int(uuid.uuid4().int % 8000)
-    rem_phone = f"+9197{str(uuid.uuid4().int)[:8]}"
-    tx_ref = f"FEE-ACK-{rem_fid}-0-TO-5000"
-
-    with get_db_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM payment_first_sync_state WHERE id = 1")
-            orig_sync = cur.fetchone()
-            cur.execute(
-                """
-                INSERT INTO students (
-                    ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                    subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                    documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                )
-                VALUES (%s, 'Removable Student', 'Parent Rem', %s, '10', 'CBSE',
-                        '{"Physics"}', '26-27', 20000, 20000, 5000,
-                        %s, %s, TRUE, FALSE, NULL)
-                RETURNING id
-                """,
-                (rem_roll, rem_phone, f"doc-rem-{tag}", f"IA-ACK-{tag}-REM"),
-            )
-            stu_id = cur.fetchone()["id"]
-            cur.execute(
-                """
-                INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                """,
-                (stu_id, rem_roll, tx_ref, f"doc-rem-{tag}", f"IA-ACK-{tag}-REM"),
-            )
-            cur.execute(
-                """
-                INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                VALUES (%s, 'Removable Student CBSE 10P 26-27', %s, 'Saved to Google Contacts', NOW())
-                ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                """,
-                (rem_phone, f"people/rem-{tag}"),
-            )
-            cur.execute(
-                """
-                INSERT INTO automation_jobs (job_type, idempotency_key, ia_number, payload, status)
-                VALUES ('post_receipt_onboarding', %s, %s, '{}'::jsonb, 'pending')
-                """,
-                (f"job-rem-{tag}", rem_roll),
-            )
-            cur.execute(
-                """
-                INSERT INTO billing_queue (student_id, ia_number, customer_name, customer_phone, amount_paid, agreed_fee, balance_fee, total_terms, status, transaction_ref)
-                VALUES (%s, %s, 'Parent Rem', %s, 5000, 20000, 15000, 3, 'Pending Retry', %s)
-                """,
-                (stu_id, rem_roll, rem_phone, f"BQ-REM-{tag}"),
-            )
-            cur.execute(
-                """
-                INSERT INTO whatsapp_outbox (idempotency_key, ia_number, masked_phone, template_name, body_params, status)
-                VALUES (%s, %s, '+91******9999', 'payment_acknowledgement', '[]'::jsonb, 'failed')
-                """,
-                (f"wa-ack:{rem_roll}:{tx_ref}", rem_roll),
-            )
-            cur.execute(
-                """
-                INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason)
-                VALUES (%s, 'cbse|10|p|26-27', 'pending_group_configuration', 'waiting')
-                """,
-                (rem_roll,),
-            )
-
-    class _FakeCursor:
-        def __init__(self):
-            self._rows = []
-
-        def execute(self, sql, params=None):
-            if "FROM public.students s" in sql and "JOIN public.fees f" in sql:
-                # Simulate GenieCampus showing a NEW higher fee_paid=12000 for removed student
-                self._rows = [
-                    (
-                        rem_fid, rem_roll, 20000, 12000, None,
-                        "Removable Student", "10", "CBSE", rem_phone, "Parent Rem", None,
-                        "Regular Batch", "2026", "2027",
-                    ),
-                ]
-            elif "FROM public.student_subjects" in sql:
-                self._rows = [("Physics",)]
-            else:
-                self._rows = []
-
-        def fetchall(self):
-            return self._rows
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    class _FakeConn:
-        def cursor(self):
-            return _FakeCursor()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
-    monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", rem_roll)
-
-    try:
-        # 1. Non-admin cannot remove; historical student cannot be removed
-        coun_tok = create_access_token("coun1", "counselor")
-        assert client.post(f"/api/v1/students/{rem_roll}/remove", headers={"Authorization": f"Bearer {coun_tok}"}).status_code == 403
-        assert client.post("/api/v1/students/IA100/remove", headers=_admin_hdr()).status_code == 403
-
-        # 2. Admin removes student -> cancels pending automation, hides from active dashboard, preserves history
-        r_rem = client.post(
-            f"/api/v1/students/{rem_roll}/remove",
-            headers=_admin_hdr(),
-            json={"reason": "Duplicate test entry"},
-        )
-        assert r_rem.status_code == 200
-        rem_body = r_rem.json()
-        assert rem_body["is_archived"] is True
-        assert rem_body["cancelled_jobs"] >= 1
-        assert rem_body["cancelled_billing"] >= 1
-        assert rem_body["cancelled_outbox"] >= 1
-
-        # Active list excludes removed student; archived view includes it
-        r_act = client.get(f"/api/v1/students?q={rem_roll}", headers=_admin_hdr())
-        assert r_act.status_code == 200
-        assert not any(s["ia_number"] == rem_roll for s in r_act.json()["items"])
-        assert r_act.json()["archived_count"] >= 1
-
-        r_arch = client.get(f"/api/v1/students?archived=archived&q={rem_roll}", headers=_admin_hdr())
-        assert r_arch.status_code == 200
-        assert any(s["ia_number"] == rem_roll and s["is_archived"] is True for s in r_arch.json()["items"])
-
-        assert not any(p["ia_number"] == rem_roll for p in client.get("/api/v1/payments", headers=_admin_hdr()).json()["items"])
-        assert not any(i["ia_number"] == rem_roll for i in client.get("/api/v1/receipts", headers=_admin_hdr()).json()["receipts"])
-
-        # Preserved DB records: payments, google_contacts_sync, cancelled statuses, and audit_logs
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["cnt"] == 1
-                cur.execute("SELECT sync_status FROM google_contacts_sync WHERE phone = %s", (rem_phone,))
-                assert cur.fetchone()["sync_status"] == "Saved to Google Contacts"
-                cur.execute("SELECT status FROM automation_jobs WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "cancelled"
-                cur.execute("SELECT status FROM billing_queue WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "Cancelled"
-                cur.execute("SELECT status FROM whatsapp_outbox WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["status"] == "cancelled_student_removed"
-                cur.execute("SELECT action FROM audit_logs WHERE resource = %s AND action = 'student_removed'", (rem_roll,))
-                assert cur.fetchone() is not None
-
-        # 3. GenieCampus polling & background retries MUST skip the removed student completely
-        sync_res = asyncio.run(
-            sync_confirmed_payments(
-                conn_factory=lambda: _FakeConn(),
-                documind_client=DocuMindClient(),
-                whatsapp_client=WhatsAppClient(),
-            )
-        )
-        assert sync_res["new_payments"] == 0
-        assert sync_res["skipped_archived"] == 1
-
-        assert asyncio.run(dispatch_pending_whatsapp_after_consent(rem_roll))["status"] == "skipped_student_archived"
-        assert asyncio.run(retry_due_billing_items())["processed"] == 0
-        wa_retry = asyncio.run(reconcile_and_retry_whatsapp_outbox())
-        assert not any(r.get("ia_number") == rem_roll for r in wa_retry.get("results", []))
-
-        # 4. Restore student -> reappears in active dashboard without duplicating records
-        r_res = client.post(f"/api/v1/students/{rem_roll}/restore", headers=_admin_hdr())
-        assert r_res.status_code == 200 and r_res.json()["is_archived"] is False
-        r_act2 = client.get(f"/api/v1/students?q={rem_roll}", headers=_admin_hdr())
-        assert any(s["ia_number"] == rem_roll and s["is_archived"] is False for s in r_act2.json()["items"])
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (rem_roll,))
-                assert cur.fetchone()["cnt"] == 1
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM audit_logs WHERE resource = %s", (rem_roll,))
-                cur.execute("DELETE FROM automation_logs WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM automation_jobs WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM billing_queue WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM payment_first_fee_seen WHERE roll_no = %s", (rem_roll,))
-                cur.execute("DELETE FROM payments WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM students WHERE ia_number = %s", (rem_roll,))
-                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (rem_phone,))
-                cur.execute(
-                    """
-                    UPDATE payment_first_sync_state
-                    SET last_synced_fee_id = %s,
-                        last_synced_payment_id = %s,
-                        last_run_at = %s,
-                        last_status = %s,
-                        synced_count = %s
-                    WHERE id = 1
-                    """,
-                    (
-                        orig_sync["last_synced_fee_id"],
-                        orig_sync["last_synced_payment_id"],
-                        orig_sync["last_run_at"],
-                        orig_sync["last_status"],
-                        orig_sync["synced_count"],
-                    ),
-                )
-
-
-def test_bulk_whatsapp_consent_opt_out_and_pending_pdf_dispatch(monkeypatch):
-    """
-    Verify simplified WhatsApp consent workflow:
-    - Payment alone never grants consent
-    - Bulk confirmation updates eligible students & sends ALL held payment PDFs
-    - Opted-out parents and historical students are preserved/blocked
-    - Duplicate bulk calls do not resend PDFs
-    - Pre-recorded phone consent syncs automatically on first payment & when recorded after payment
-    """
-    from unittest.mock import AsyncMock
-
-    from integrations.documind import DocuMindClient
-    from integrations.google_contacts import GoogleContactsClient
-    from integrations.whatsapp import WhatsAppClient
-
-    tag = uuid.uuid4().hex[:6].upper()
-    s1_roll = f"IA-BULK1-{tag}"
-    s2_roll = f"IA-BULK2-{tag}"
-    opt_roll = f"IA-BULKO-{tag}"
-    pre_roll = f"IA-BULKP-{tag}"
-    s1_phone = f"+9195{str(uuid.uuid4().int)[:8]}"
-    s2_phone = f"+9194{str(uuid.uuid4().int)[:8]}"
-    opt_phone = f"+9193{str(uuid.uuid4().int)[:8]}"
-    pre_phone = f"+9192{str(uuid.uuid4().int)[:8]}"
-
-    wa_sends: list[dict] = []
-
-    async def fake_download_pdf(self, doc_id: str, fallback_student=None) -> bytes:
-        return b"%PDF-1.4\n%bulk-test\n%%EOF"
-
-    async def fake_sync_contact(self, **kwargs):
-        ph = kwargs["raw_phone"]
-        cname = kwargs.get("name") or f"{kwargs.get('student_name', 'Student')} CBSE 10B 26-27"
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                    VALUES (%s, %s, %s, 'Saved (Test)', NOW())
-                    ON CONFLICT (phone) DO UPDATE SET contact_name = EXCLUDED.contact_name, sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                    """,
-                    (ph, cname, f"people/bulk-{tag}"),
-                )
-        return {"status": "Saved (Test)", "resource_name": f"people/bulk-{tag}"}
-
-    orig_send_template = WhatsAppClient.send_template_message
-
-    async def spy_send_template(self, *, to_phone, template_name, body_params, **kwargs):
-        res = await orig_send_template(
-            self,
-            to_phone=to_phone,
-            template_name=template_name,
-            body_params=body_params,
-            **kwargs,
-        )
-        if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
-            wa_sends.append(
-                {
-                    "phone": to_phone,
-                    "template_name": template_name,
-                    "idempotency_key": kwargs.get("idempotency_key"),
-                    "status": res.get("status"),
-                }
-            )
-        return res
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(DocuMindClient, "download_document_pdf", fake_download_pdf)
-    monkeypatch.setattr(GoogleContactsClient, "sync_contact", fake_sync_contact)
-    monkeypatch.setattr(WhatsAppClient, "send_template_message", spy_send_template)
-
-    try:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                # 1) Eligible student with 2 held payments and NO consent yet
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'Bulk One', 'Parent One', %s, '10', 'CBSE',
-                            '{"Mathematics","Physics"}', '26-27', 24000, 24000, 12000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (s1_roll, s1_phone, f"doc-{tag}-2", f"IA-ACK-{tag}-2"),
-                )
-                s1_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES
-                      (%s, %s, %s, 1, 6000, 'Cumulative Fee Sync', TRUE, %s, %s),
-                      (%s, %s, %s, 2, 6000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (
-                        s1_id, s1_roll, f"FEE-ACK-{tag}-1", f"doc-{tag}-1", f"IA-ACK-{tag}-1",
-                        s1_id, s1_roll, f"FEE-ACK-{tag}-2", f"doc-{tag}-2", f"IA-ACK-{tag}-2",
-                    ),
-                )
-
-                # 2) Eligible student with 1 held payment and NO consent yet
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'Bulk Two', 'Parent Two', %s, '10', 'CBSE',
-                            '{"Physics"}', '26-27', 20000, 20000, 5000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (s2_roll, s2_phone, f"doc-{tag}-3", f"IA-ACK-{tag}-3"),
-                )
-                s2_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (s2_id, s2_roll, f"FEE-ACK-{tag}-3", f"doc-{tag}-3", f"IA-ACK-{tag}-3"),
-                )
-
-                # 3) Eligible student whose parent previously OPTED OUT
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'Opted Out Student', 'Opt Parent', %s, '10', 'CBSE',
-                            '{"Mathematics"}', '26-27', 20000, 20000, 5000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (opt_roll, opt_phone, f"doc-{tag}-opt", f"IA-ACK-{tag}-OPT"),
-                )
-                opt_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (opt_id, opt_roll, f"FEE-ACK-{tag}-OPT", f"doc-{tag}-opt", f"IA-ACK-{tag}-OPT"),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO whatsapp_consent_records (phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at)
-                    VALUES (%s, FALSE, TRUE, 'whatsapp_inbound_stop', NOW(), NOW())
-                    ON CONFLICT (phone) DO UPDATE SET consent_granted = FALSE, opt_out = TRUE, updated_at = NOW()
-                    """,
-                    (opt_phone,),
-                )
-
-        # Dashboard & students list show pending_consent_count and filter pending cleanly
-        r_list = client.get("/api/v1/students?consent_status=pending&include_test=true", headers=_admin_hdr())
-        assert r_list.status_code == 200
-        list_body = r_list.json()
-        assert list_body["pending_consent_count"] >= 2
-        listed_ias = {x["ia_number"] for x in list_body["items"]}
-        assert s1_roll in listed_ias and s2_roll in listed_ias
-        assert opt_roll not in listed_ias  # Opted out students are not shown as pending consent
-
-        r_ov = client.get("/api/v1/dashboard/overview", headers=_admin_hdr())
-        assert r_ov.status_code == 200
-        assert r_ov.json()["metrics"]["pending_consent_count"] >= 2
-
-        # Accountant must receive 403 on bulk consent
-        acc_tok = create_access_token("acct", "accountant")
-        assert (
-            client.post(
-                "/api/v1/students/bulk-whatsapp-consent",
-                headers={"Authorization": f"Bearer {acc_tok}"},
-                json={"ia_numbers": [s1_roll], "consent_source": "Written Admission Form"},
-            ).status_code
-            == 403
-        )
-
-        # Execute bulk confirmation across eligible, opted-out, and historical students
-        r_bulk = client.post(
-            "/api/v1/students/bulk-whatsapp-consent",
-            headers=_admin_hdr(),
-            json={
-                "ia_numbers": [s1_roll, s2_roll, opt_roll, "IA100"],
-                "consent_granted": True,
-                "consent_date": "2026-12-11",
-                "consent_source": "Written Admission Form",
-            },
-        )
-        assert r_bulk.status_code == 200
-        bulk_data = r_bulk.json()
-        assert bulk_data["confirmed"] == 2
-        assert bulk_data["dispatched"] == 2
-        assert bulk_data["skipped_opted_out"] == 1
-        assert bulk_data["blocked_historical"] == 1
-
-        # Verify ALL 3 held PDFs (2 installments for s1, 1 installment for s2) were dispatched,
-        # plus at most one group invite per student, and 0 for opt_roll/IA100
-        ack_sends = [w for w in wa_sends if w["template_name"] == "payment_acknowledgement"]
-        grp_sends = [w for w in wa_sends if w["template_name"] == "class_group_invitation"]
-        assert len(ack_sends) == 3
-        assert len(grp_sends) <= 2
-        assert {w["phone"] for w in wa_sends} == {s1_phone, s2_phone}
-        assert opt_phone not in {w["phone"] for w in wa_sends}
-
-        total_before_dup = len(wa_sends)
-        # Re-running bulk confirmation must remain strictly idempotent (zero duplicate PDFs or invites)
-        r_bulk_dup = client.post(
-            "/api/v1/students/bulk-whatsapp-consent",
-            headers=_admin_hdr(),
-            json={"ia_numbers": [s1_roll, s2_roll], "consent_source": "Written Admission Form"},
-        )
-        assert r_bulk_dup.status_code == 200
-        assert len(wa_sends) == total_before_dup
-
-        # Opt-out must remain TRUE in DB
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT consent_granted, opt_out FROM whatsapp_consent_records WHERE phone = %s", (opt_phone,))
-                opt_rec = cur.fetchone()
-                assert opt_rec["opt_out"] is True and opt_rec["consent_granted"] is False
-
-        # Pre-recording consent by phone after payment also syncs & dispatches
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'Pre Phone Stu', 'Pre Parent', %s, '10', 'CBSE',
-                            '{"Mathematics"}', '26-27', 18000, 18000, 4000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (pre_roll, pre_phone, f"doc-{tag}-pre", f"IA-ACK-{tag}-PRE"),
-                )
-                pre_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 4000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (pre_id, pre_roll, f"FEE-ACK-{tag}-PRE", f"doc-{tag}-pre", f"IA-ACK-{tag}-PRE"),
-                )
-
-        r_phone = client.post(
-            "/api/v1/whatsapp-consent",
-            headers=_admin_hdr(),
-            json={"phone": pre_phone, "consent_granted": True, "consent_source": "Admission Desk"},
-        )
-        assert r_phone.status_code == 200
-        assert pre_roll in r_phone.json()["synced_students"]
-        ack_after_phone = [w for w in wa_sends if w["template_name"] == "payment_acknowledgement"]
-        assert len(ack_after_phone) == 4
-        assert ack_after_phone[-1]["phone"] == pre_phone
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                for rn in (s1_roll, s2_roll, opt_roll, pre_roll):
-                    cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (rn,))
-                    cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (rn,))
-                    cur.execute("DELETE FROM payments WHERE ia_number = %s", (rn,))
-                    cur.execute("DELETE FROM students WHERE ia_number = %s", (rn,))
-                for ph in (s1_phone, s2_phone, opt_phone, pre_phone):
-                    cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (ph,))
-                    cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (ph,))
-
-
 def test_overpaid_fee_isolation_recovery_and_nocache_headers(monkeypatch):
     """
     Verify that a GenieCampus fee anomaly (fee_paid > total_fee) never crashes sync_confirmed_payments()
@@ -1617,184 +515,6 @@ def test_overpaid_fee_isolation_recovery_and_nocache_headers(monkeypatch):
                 )
 
 
-def test_parent_inbound_whatsapp_opt_in_auto_dispatch_and_stop_preservation(monkeypatch):
-    """
-    Verify parent-initiated WhatsApp opt-in via signed Meta webhook:
-    - Casual chat ('HELLO') never grants consent
-    - Pre-admission or post-payment opt-in ('I consent to receive Intellekt Academy fee updates')
-      synchronizes consent and automatically dispatches held payment PDF without manual dashboard intervention
-    - 'STOP' withdraws consent (opt_out=True) and casual 'YES' never overrides opt-out
-    - Historical phone inbound opt-in is ignored
-    """
-    import hashlib
-    import hmac
-    import json
-    from integrations.documind import DocuMindClient
-    from integrations.google_contacts import GoogleContactsClient
-    from integrations.whatsapp import WhatsAppClient
-
-    tag = uuid.uuid4().hex[:6].upper()
-    stu_roll = f"IA-OPTIN-{tag}"
-    raw10 = f"91{str(uuid.uuid4().int)[:8]}"
-    stu_phone = f"+91{raw10}"
-    wa_from = f"91{raw10}"
-
-    settings = get_settings()
-    monkeypatch.setattr(settings, "documind_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
-    monkeypatch.setattr(settings, "whatsapp_app_secret", "test-meta-secret-optin")
-
-    wa_sends: list[dict] = []
-
-    async def fake_download_pdf(self, doc_id: str, fallback_student=None) -> bytes:
-        return b"%PDF-1.4\n%optin-test\n%%EOF"
-
-    async def fake_sync_contact(self, **kwargs):
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
-                    VALUES (%s, %s, %s, 'Saved (Test)', NOW())
-                    ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
-                    """,
-                    (kwargs["raw_phone"], kwargs["name"], f"people/opt-{tag}"),
-                )
-        return {"status": "Saved (Test)", "resource_name": f"people/opt-{tag}"}
-
-    orig_send = WhatsAppClient.send_template_message
-
-    async def spy_send(self, *, to_phone, template_name, body_params, **kwargs):
-        res = await orig_send(
-            self,
-            to_phone=to_phone,
-            template_name=template_name,
-            body_params=body_params,
-            **kwargs,
-        )
-        if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
-            wa_sends.append({"phone": to_phone, "template_name": template_name, "status": res.get("status")})
-        return res
-
-    monkeypatch.setattr(DocuMindClient, "download_document_pdf", fake_download_pdf)
-    monkeypatch.setattr(GoogleContactsClient, "sync_contact", fake_sync_contact)
-    monkeypatch.setattr(WhatsAppClient, "send_template_message", spy_send)
-
-    def _post_meta(msg_id: str, from_digits: str, body_text: str):
-        payload = {
-            "entry": [
-                {
-                    "changes": [
-                        {
-                            "value": {
-                                "messages": [
-                                    {
-                                        "id": msg_id,
-                                        "from": from_digits,
-                                        "type": "text",
-                                        "text": {"body": body_text},
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ]
-        }
-        raw = json.dumps(payload).encode("utf-8")
-        sig = "sha256=" + hmac.new(b"test-meta-secret-optin", raw, hashlib.sha256).hexdigest()
-        return client.post("/webhooks/whatsapp", content=raw, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
-
-    created_ev_keys = []
-    try:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO students (
-                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
-                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
-                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
-                    )
-                    VALUES (%s, 'OptIn Student', 'OptIn Parent', %s, '10', 'CBSE',
-                            '{"Mathematics"}', '26-27', 20000, 20000, 5000,
-                            %s, %s, FALSE, FALSE, NULL)
-                    RETURNING id
-                    """,
-                    (stu_roll, stu_phone, f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-                stu_id = cur.fetchone()["id"]
-                cur.execute(
-                    """
-                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
-                    VALUES (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
-                    """,
-                    (stu_id, stu_roll, f"FEE-ACK-{tag}-1", f"doc-opt-{tag}", f"IA-ACK-{tag}-1"),
-                )
-
-        # 1. Casual greeting must NOT grant consent
-        m0 = f"wamid.hello.{tag}"
-        created_ev_keys.append(f"msg:{m0}")
-        r0 = _post_meta(m0, wa_from, "HELLO")
-        assert r0.status_code == 200
-        assert r0.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == 0
-
-        # 2. Parent sends affirmative admission WhatsApp consent -> auto-sync & auto-dispatch PDF!
-        m1 = f"wamid.optin.{tag}"
-        created_ev_keys.append(f"msg:{m1}")
-        r1 = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1.status_code == 200
-        b1 = r1.json()
-        assert b1["opt_ins_processed"] == 1
-        assert any(d["ia_number"] == stu_roll and d["status"] == "dispatched" for d in b1["dispatched_students"])
-        assert any(w["phone"] == stu_phone and w["template_name"] == "payment_acknowledgement" for w in wa_sends)
-        sends_after_optin = len(wa_sends)
-
-        # Duplicate webhook event replay must not send again
-        r1_dup = _post_meta(m1, wa_from, "I consent to receive Intellekt Academy fee acknowledgements on WhatsApp")
-        assert r1_dup.status_code == 200
-        assert r1_dup.json()["opt_ins_processed"] == 0
-        assert len(wa_sends) == sends_after_optin
-
-        # 3. Parent sends STOP -> opt-out recorded and student whatsapp_consent becomes FALSE
-        m2 = f"wamid.stop.{tag}"
-        created_ev_keys.append(f"msg:{m2}")
-        r2 = _post_meta(m2, wa_from, "STOP")
-        assert r2.status_code == 200
-        assert r2.json()["opt_outs_processed"] == 1
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT whatsapp_consent FROM students WHERE ia_number = %s", (stu_roll,))
-                assert cur.fetchone()["whatsapp_consent"] is False
-
-        # Casual 'YES' after STOP must NOT override opt_out=TRUE
-        m3 = f"wamid.yes.{tag}"
-        created_ev_keys.append(f"msg:{m3}")
-        r3 = _post_meta(m3, wa_from, "YES")
-        assert r3.status_code == 200
-        assert r3.json()["opt_ins_processed"] == 0
-
-        # 4. Historical phone opt-in must be ignored cleanly
-        m4 = f"wamid.hist.{tag}"
-        created_ev_keys.append(f"msg:{m4}")
-        r4 = _post_meta(m4, "917584212364", "CONSENT")
-        assert r4.status_code == 200
-        assert r4.json()["opt_ins_processed"] == 0
-    finally:
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                for ek in created_ev_keys:
-                    cur.execute("DELETE FROM whatsapp_webhook_events WHERE event_key = %s", (ek,))
-                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM payments WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM students WHERE ia_number = %s", (stu_roll,))
-                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (stu_phone,))
-                cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (stu_phone,))
-
-
 def test_remove_and_restore_student_stops_poll_and_preserves_history(monkeypatch):
     """
     Verify admin-only soft-delete/removal and restoration of post-cutover students:
@@ -2027,3 +747,190 @@ def test_remove_and_restore_student_stops_poll_and_preserves_history(monkeypatch
                         orig_sync["synced_count"],
                     ),
                 )
+
+
+def test_consent_exception_opt_out_audit_and_no_payment_auto_grant(monkeypatch):
+    """
+    Verify in-person consent workflow & exception mechanism:
+    - Bulk endpoint is removed (no longer part of normal workflow)
+    - Inbound Meta webhook does NOT grant consent on casual text or 'YES' (opt-in requirement removed),
+      while still honoring 'STOP' opt-out withdrawal
+    - Exception withdrawal marks student opted-out, cancels queued outbox/invites, and records audit_logs
+    - Documented exception restoration dispatches ALL held payment PDFs (without duplicates) & records audit_logs
+    - Non-admin roles receive 403 and historical baseline students remain blocked (403)
+    """
+    import hashlib
+    import hmac
+    import json
+    from integrations.documind import DocuMindClient
+    from integrations.google_contacts import GoogleContactsClient
+    from integrations.whatsapp import WhatsAppClient
+
+    tag = uuid.uuid4().hex[:6].upper()
+    stu_roll = f"IA-EXC-{tag}"
+    raw10 = f"91{str(uuid.uuid4().int)[:8]}"
+    stu_phone = f"+91{raw10}"
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "documind_mode", "mock")
+    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
+    monkeypatch.setattr(settings, "whatsapp_app_secret", "test-meta-secret-exc")
+
+    wa_sends: list[dict] = []
+
+    async def fake_download_pdf(self, doc_id: str, fallback_student=None) -> bytes:
+        return b"%PDF-1.4\n%exc-test\n%%EOF"
+
+    async def fake_sync_contact(self, **kwargs):
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                    VALUES (%s, %s, %s, 'Saved (Test)', NOW())
+                    ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
+                    """,
+                    (kwargs["raw_phone"], kwargs["name"], f"people/exc-{tag}"),
+                )
+        return {"status": "Saved (Test)", "resource_name": f"people/exc-{tag}"}
+
+    orig_send = WhatsAppClient.send_template_message
+
+    async def spy_send(self, *, to_phone, template_name, body_params, **kwargs):
+        res = await orig_send(
+            self,
+            to_phone=to_phone,
+            template_name=template_name,
+            body_params=body_params,
+            **kwargs,
+        )
+        if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
+            wa_sends.append({"phone": to_phone, "template_name": template_name, "status": res.get("status")})
+        return res
+
+    monkeypatch.setattr(DocuMindClient, "download_document_pdf", fake_download_pdf)
+    monkeypatch.setattr(GoogleContactsClient, "sync_contact", fake_sync_contact)
+    monkeypatch.setattr(WhatsAppClient, "send_template_message", spy_send)
+
+    created_ev_keys = []
+    try:
+        # Bulk consent confirmation route must no longer be exposed
+        r_bulk_removed = client.post(
+            "/api/v1/students/bulk-whatsapp-consent",
+            headers=_admin_hdr(),
+            json={"ia_numbers": ["IA999"]},
+        )
+        assert r_bulk_removed.status_code in (404, 405, 422)
+
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO students (
+                        ia_number, student_name, parent_name, parent_phone, class_grade, board,
+                        subjects, academic_year, gross_fee, agreed_fee, paid_amount,
+                        documind_document_id, documind_receipt_no, whatsapp_consent, is_historical, demo_run_id
+                    )
+                    VALUES (%s, 'Exception Student', 'Parent Exc', %s, '10', 'CBSE',
+                            '{"Mathematics"}', '26-27', 20000, 20000, 10000,
+                            %s, %s, FALSE, FALSE, NULL)
+                    RETURNING id
+                    """,
+                    (stu_roll, stu_phone, f"doc-exc-{tag}-2", f"IA-ACK-{tag}-2"),
+                )
+                stu_id = cur.fetchone()["id"]
+                cur.execute(
+                    """
+                    INSERT INTO payments (student_id, ia_number, transaction_ref, installment_no, amount, payment_method, verified, documind_document_id, documind_receipt_no)
+                    VALUES
+                      (%s, %s, %s, 1, 5000, 'Cumulative Fee Sync', TRUE, %s, %s),
+                      (%s, %s, %s, 2, 5000, 'Cumulative Fee Sync', TRUE, %s, %s)
+                    """,
+                    (
+                        stu_id, stu_roll, f"FEE-ACK-{tag}-1", f"doc-exc-{tag}-1", f"IA-ACK-{tag}-1",
+                        stu_id, stu_roll, f"FEE-ACK-{tag}-2", f"doc-exc-{tag}-2", f"IA-ACK-{tag}-2",
+                    ),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO whatsapp_outbox (idempotency_key, ia_number, masked_phone, template_name, body_params, status)
+                    VALUES (%s, %s, '+91******8888', 'payment_acknowledgement', '[]'::jsonb, 'skipped_no_authoritative_consent')
+                    """,
+                    (f"wa-ack:{stu_roll}:QUEUED-{tag}", stu_roll),
+                )
+
+        # Inbound WhatsApp text ('CONSENT') must NOT be required or auto-grant consent
+        m_in = f"wamid.in.{tag}"
+        created_ev_keys.append(f"msg:{m_in}")
+        payload_in = json.dumps({"entry": [{"changes": [{"value": {"messages": [{"id": m_in, "from": f"91{raw10}", "type": "text", "text": {"body": "CONSENT"}}]}}]}]}).encode("utf-8")
+        sig_in = "sha256=" + hmac.new(b"test-meta-secret-exc", payload_in, hashlib.sha256).hexdigest()
+        r_in = client.post("/webhooks/whatsapp", content=payload_in, headers={"X-Hub-Signature-256": sig_in, "Content-Type": "application/json"})
+        assert r_in.status_code == 200
+        assert len(wa_sends) == 0
+
+        # Non-admin & historical protection enforced on exception endpoint
+        coun_tok = create_access_token("coun_exc", "counselor")
+        assert client.post(
+            f"/api/v1/students/{stu_roll}/whatsapp-consent",
+            headers={"Authorization": f"Bearer {coun_tok}"},
+            json={"consent_granted": False, "consent_date": "2026-12-11", "consent_source": "Declined"},
+        ).status_code == 403
+        assert client.post(
+            "/api/v1/students/IA100/whatsapp-consent",
+            headers=_admin_hdr(),
+            json={"consent_granted": False, "consent_date": "2026-12-11", "consent_source": "Declined"},
+        ).status_code == 403
+
+        # Admin marks permission declined/withdrawn -> cancels queued outbox, logs audit, sends nothing
+        r_decline = client.post(
+            f"/api/v1/students/{stu_roll}/whatsapp-consent",
+            headers=_admin_hdr(),
+            json={"consent_granted": False, "consent_date": "2026-12-11", "consent_source": "Parent declined permission"},
+        )
+        assert r_decline.status_code == 200
+        assert r_decline.json()["whatsapp_consent"] is False
+        assert r_decline.json()["consent_record"]["opt_out"] is True
+        assert len(wa_sends) == 0
+
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status FROM whatsapp_outbox WHERE ia_number = %s", (stu_roll,))
+                assert cur.fetchone()["status"] == "skipped_opted_out"
+                cur.execute("SELECT action FROM audit_logs WHERE resource = %s AND action = 'whatsapp_permission_declined_or_withdrawn'", (stu_roll,))
+                assert cur.fetchone() is not None
+
+        # Documented exception approval automatically dispatches BOTH held payment PDFs
+        r_grant = client.post(
+            f"/api/v1/students/{stu_roll}/whatsapp-consent",
+            headers=_admin_hdr(),
+            json={"consent_granted": True, "consent_date": "2026-12-11", "consent_source": "In-person signed form exception"},
+        )
+        assert r_grant.status_code == 200
+        assert r_grant.json()["whatsapp_consent"] is True
+        ack_sends = [w for w in wa_sends if w["template_name"] == "payment_acknowledgement"]
+        assert len(ack_sends) == 2
+
+        # STOP webhook withdraws permission & syncs students.whatsapp_consent = FALSE
+        m_stop = f"wamid.stop.{tag}"
+        created_ev_keys.append(f"msg:{m_stop}")
+        payload_stop = json.dumps({"entry": [{"changes": [{"value": {"messages": [{"id": m_stop, "from": f"91{raw10}", "type": "text", "text": {"body": "STOP"}}]}}]}]}).encode("utf-8")
+        sig_stop = "sha256=" + hmac.new(b"test-meta-secret-exc", payload_stop, hashlib.sha256).hexdigest()
+        r_stop = client.post("/webhooks/whatsapp", content=payload_stop, headers={"X-Hub-Signature-256": sig_stop, "Content-Type": "application/json"})
+        assert r_stop.status_code == 200
+        assert r_stop.json()["opt_outs_processed"] == 1
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT whatsapp_consent FROM students WHERE ia_number = %s", (stu_roll,))
+                assert cur.fetchone()["whatsapp_consent"] is False
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                for ek in created_ev_keys:
+                    cur.execute("DELETE FROM whatsapp_webhook_events WHERE event_key = %s", (ek,))
+                cur.execute("DELETE FROM audit_logs WHERE resource = %s", (stu_roll,))
+                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (stu_roll,))
+                cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (stu_roll,))
+                cur.execute("DELETE FROM payments WHERE ia_number = %s", (stu_roll,))
+                cur.execute("DELETE FROM students WHERE ia_number = %s", (stu_roll,))
+                cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (stu_phone,))
+                cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (stu_phone,))

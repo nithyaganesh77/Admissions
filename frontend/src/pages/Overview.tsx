@@ -147,26 +147,6 @@ export default function Overview({ user, onOpenStudent, onNavigate }: OverviewPr
         </div>
       </div>
 
-      {/* Pending WhatsApp Consent Banner */}
-      {(m.pending_consent_count ?? 0) > 0 && (
-        <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <div className="text-sm font-semibold text-indigo-950">
-              {m.pending_consent_count} Paid Student(s) Awaiting WhatsApp Consent
-            </div>
-            <div className="text-xs text-indigo-800">
-              Confirm parent consent in bulk on the Students page to automatically send held payment PDFs.
-            </div>
-          </div>
-          <button
-            onClick={() => onNavigate('students')}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
-          >
-            Confirm in Students <ArrowRight className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       {/* Pending Verification / Alerts */}
       {pendingVerifications.length > 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">

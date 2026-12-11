@@ -1026,58 +1026,12 @@ async def verify_whatsapp_webhook_challenge(request: Request):
     raise HTTPException(status_code=403, detail="Webhook verification failed")
 
 
-_OPT_OUT_TOKENS = {"STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT", "STOP MESSAGES", "NO WHATSAPP"}
-_RE_OPT_IN_EXACT = {"START", "OPT IN", "OPTIN", "OPT-IN", "RESUME"}
-_OPT_IN_EXACT = {
-    "YES", "Y", "AGREE", "CONSENT", "OPT IN", "OPTIN", "OPT-IN",
-    "START", "CONFIRM", "ACCEPT", "I AGREE", "I CONSENT",
-    "YES CONSENT", "YES I AGREE", "WHATSAPP CONSENT", "ALLOW WHATSAPP",
-}
-_NEGATIVE_WORDS_RE = re.compile(r"\b(NO|NOT|DONT|DON'T|DENY|CANCEL|REVOKE|DECLINE|STOP|UNSUBSCRIBE)\b")
-
-
-def _extract_inbound_whatsapp_text(msg: dict) -> str:
-    txt = ((msg.get("text") or {}).get("body") or "").strip()
-    if txt:
-        return txt
-    btn = ((msg.get("button") or {}).get("text") or "").strip()
-    if btn:
-        return btn
-    inter = ((msg.get("interactive") or {}).get("button_reply") or {}).get("title") or ""
-    return str(inter).strip()
-
-
-def _classify_inbound_whatsapp_consent(raw_text: str) -> tuple[str | None, bool]:
-    """Return ('opt_out'|'opt_in'|None, is_explicit_reopt_in) from parent WhatsApp message."""
-    cleaned = re.sub(r"[^\w\s-]", " ", (raw_text or "").upper())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        return None, False
-    if cleaned in _OPT_OUT_TOKENS or re.search(r"\b(STOP|UNSUBSCRIBE|OPTOUT|OPT OUT)\b", cleaned):
-        return "opt_out", False
-    if _NEGATIVE_WORDS_RE.search(cleaned):
-        return None, False
-    if cleaned in _OPT_IN_EXACT:
-        return "opt_in", cleaned in _RE_OPT_IN_EXACT
-    has_consent_phrase = any(
-        p in cleaned
-        for p in ("CONSENT", "OPT IN", "OPT-IN", "OPTIN", "I AGREE", "GIVE CONSENT", "ALLOW WHATSAPP", "ADMISSION")
-    )
-    has_affirmative = bool(re.search(r"\b(YES|AGREE|CONSENT|CONFIRM|ACCEPT|ALLOW|OPT|INTELLEKT|RECEIVE)\b", cleaned))
-    if has_consent_phrase and has_affirmative:
-        is_reopt = bool(re.search(r"\b(OPT IN|OPTIN|OPT-IN|START|RESUME|CONSENT)\b", cleaned))
-        return "opt_in", is_reopt
-    return None, False
-
-
 @router.post("/webhooks/whatsapp")
 async def receive_whatsapp_webhook(
     request: Request,
     x_hub_signature_256: Optional[str] = Header(default=None),
 ):
     from api.security import mask_pii_payload, normalize_indian_phone, verify_meta_whatsapp_signature
-    from services.payment_first_sync_service import dispatch_pending_whatsapp_after_consent, is_historical_phone
-
     client_ip = request.client.host if request.client else "unknown"
     check_webhook_rate_limit(f"wa_webhook:{client_ip}")
 
@@ -1093,9 +1047,6 @@ async def receive_whatsapp_webhook(
 
     processed_statuses = 0
     processed_opt_outs = 0
-    processed_opt_ins = 0
-    opt_in_dispatch_ias: list[str] = []
-    dispatched_students: list[dict] = []
     masked = mask_pii_payload(payload)
 
     for entry in payload.get("entry") or []:
@@ -1125,12 +1076,11 @@ async def receive_whatsapp_webhook(
                             )
                             processed_statuses += 1
 
-            # 2. Incoming messages: opt-out keywords (STOP) and parent-initiated opt-in confirmations
+            # 2. Incoming messages & opt-out keywords
             for msg in val.get("messages") or []:
                 msg_id = msg.get("id")
                 from_raw = msg.get("from", "")
-                raw_text = _extract_inbound_whatsapp_text(msg)
-                consent_action, is_reopt = _classify_inbound_whatsapp_consent(raw_text)
+                text_body = ((msg.get("text") or {}).get("body") or "").strip().upper()
                 ev_key = f"msg:{msg_id}"
                 with get_db_conn() as conn:
                     with conn.cursor() as cur:
@@ -1138,7 +1088,7 @@ async def receive_whatsapp_webhook(
                             "INSERT INTO whatsapp_webhook_events (event_key, wamid, status, raw_payload_masked) VALUES (%s, %s, 'inbound', %s::jsonb) ON CONFLICT (event_key) DO NOTHING",
                             (ev_key, msg_id, json.dumps(masked, default=str)),
                         )
-                        if cur.rowcount > 0 and consent_action == "opt_out" and from_raw:
+                        if cur.rowcount > 0 and text_body in ("STOP", "UNSUBSCRIBE", "OPTOUT", "OPT OUT"):
                             try:
                                 norm_phone = normalize_indian_phone(from_raw)
                             except ValueError:
@@ -1162,71 +1112,8 @@ async def receive_whatsapp_webhook(
                                 (norm_phone,),
                             )
                             processed_opt_outs += 1
-                        elif cur.rowcount > 0 and consent_action == "opt_in" and from_raw:
-                            try:
-                                norm_phone = normalize_indian_phone(from_raw)
-                            except ValueError:
-                                norm_phone = f"+{from_raw.lstrip('+')}"
-                            if is_historical_phone(norm_phone):
-                                continue
-                            cur.execute(
-                                """
-                                SELECT opt_out
-                                FROM whatsapp_consent_records
-                                WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
-                                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
-                                LIMIT 1
-                                """,
-                                (norm_phone,),
-                            )
-                            prev_rec = cur.fetchone()
-                            if prev_rec and prev_rec.get("opt_out") and not is_reopt:
-                                continue
-                            cur.execute(
-                                """
-                                INSERT INTO whatsapp_consent_records (phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at)
-                                VALUES (%s, TRUE, FALSE, 'whatsapp_parent_inbound_opt_in', NOW(), NOW())
-                                ON CONFLICT (phone) DO UPDATE SET
-                                    consent_granted = TRUE,
-                                    opt_out = FALSE,
-                                    consent_source = 'whatsapp_parent_inbound_opt_in',
-                                    consent_timestamp = NOW(),
-                                    updated_at = NOW()
-                                """,
-                                (norm_phone,),
-                            )
-                            cur.execute(
-                                """
-                                UPDATE students s
-                                SET whatsapp_consent = TRUE, updated_at = NOW()
-                                WHERE RIGHT(REGEXP_REPLACE(COALESCE(s.parent_phone, ''), '[^0-9]', '', 'g'), 10)
-                                    = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
-                                  AND s.demo_run_id IS NULL
-                                  AND COALESCE(s.is_archived, FALSE) = FALSE
-                                  AND COALESCE(s.is_historical, FALSE) = FALSE
-                                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
-                                RETURNING s.ia_number
-                                """,
-                                (norm_phone,),
-                            )
-                            matched_rows = cur.fetchall()
-                            for mr in matched_rows:
-                                ia_m = mr["ia_number"]
-                                if ia_m not in opt_in_dispatch_ias:
-                                    opt_in_dispatch_ias.append(ia_m)
-                            processed_opt_ins += 1
 
-    for ia_num in opt_in_dispatch_ias:
-        disp = await dispatch_pending_whatsapp_after_consent(ia_num)
-        dispatched_students.append({"ia_number": ia_num, "status": disp.get("status") if isinstance(disp, dict) else str(disp)})
-
-    return {
-        "status": "ok",
-        "statuses_processed": processed_statuses,
-        "opt_outs_processed": processed_opt_outs,
-        "opt_ins_processed": processed_opt_ins,
-        "dispatched_students": dispatched_students,
-    }
+    return {"status": "ok", "statuses_processed": processed_statuses, "opt_outs_processed": processed_opt_outs}
 
 
 @router.post("/whatsapp/outbox/{outbox_id}/retry", dependencies=[Depends(require_role("admin", "accountant"))])
