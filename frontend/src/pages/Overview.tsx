@@ -57,7 +57,7 @@ export default function Overview({ user, onOpenStudent, onNavigate }: OverviewPr
     return (
       <div className="rounded-xl bg-rose-50 border border-rose-200 p-4 text-sm text-rose-700 flex items-center justify-between">
         <span>{error}</span>
-        <button onClick={load} className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium">
+        <button onClick={() => load(false)} className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium">
           Retry
         </button>
       </div>
