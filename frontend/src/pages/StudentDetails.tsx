@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,6 +9,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { apiFetch, formatDateIN, formatINR, formatIST, openAuthorizedPdf } from '../api';
+import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser } from '../types';
 
 interface StudentDetailsProps {
@@ -26,34 +27,44 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const [consentSource, setConsentSource] = useState('Written Admission Form');
   const [savingConsent, setSavingConsent] = useState(false);
   const [consentMsg, setConsentMsg] = useState<string | null>(null);
+  const formInitializedForIaRef = useRef<string | null>(null);
 
-  const loadStudent = async () => {
-    setLoading(true);
-    setError(null);
+  const loadStudent = async (silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const res = await apiFetch(`/students/${encodeURIComponent(iaNumber)}`, user.token);
       setData(res);
-      if (res?.whatsapp_consent_record) {
-        setConsentGranted(Boolean(res.whatsapp_consent_record.consent_granted && !res.whatsapp_consent_record.opt_out));
-        if (res.whatsapp_consent_record.consent_source) {
-          setConsentSource(res.whatsapp_consent_record.consent_source);
+      if (!silent || formInitializedForIaRef.current !== iaNumber) {
+        formInitializedForIaRef.current = iaNumber;
+        if (res?.whatsapp_consent_record) {
+          setConsentGranted(Boolean(res.whatsapp_consent_record.consent_granted && !res.whatsapp_consent_record.opt_out));
+          if (res.whatsapp_consent_record.consent_source) {
+            setConsentSource(res.whatsapp_consent_record.consent_source);
+          }
+          if (res.whatsapp_consent_record.consent_timestamp) {
+            setConsentDate(String(res.whatsapp_consent_record.consent_timestamp).slice(0, 10));
+          }
+        } else {
+          setConsentGranted(Boolean(res?.student?.whatsapp_consent));
         }
-        if (res.whatsapp_consent_record.consent_timestamp) {
-          setConsentDate(String(res.whatsapp_consent_record.consent_timestamp).slice(0, 10));
-        }
-      } else {
-        setConsentGranted(Boolean(res?.student?.whatsapp_consent));
       }
+      setError(null);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load student details.');
+      if (!silent) {
+        setError(err?.message || 'Failed to load student details.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadStudent();
+    formInitializedForIaRef.current = null;
+    loadStudent(false);
   }, [iaNumber, user.token]);
+
+  useAutoRefresh(() => loadStudent(true), 15000, Boolean(user?.token && iaNumber));
 
   const handleSaveConsent = async (e: React.FormEvent) => {
     e.preventDefault();

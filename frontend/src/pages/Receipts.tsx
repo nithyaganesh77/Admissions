@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, Download, Eye, FileText, RefreshCw } from 'lucide-react';
 import { apiFetch, formatINR, formatIST, openAuthorizedPdf } from '../api';
+import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser } from '../types';
 
 interface ReceiptsProps {
@@ -16,24 +17,29 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const res = await apiFetch('/receipts', user.token);
       setReceipts(res.receipts || res.invoices || []);
       setQueue(res.billing_queue || []);
       setMockMode(Boolean(res.documind_mock_mode));
+      setError(null);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load receipts.');
+      if (!silent) {
+        setError(err?.message || 'Failed to load receipts.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    load(false);
   }, [user.token]);
+
+  useAutoRefresh(() => load(true), 15000, Boolean(user?.token));
 
   const handleRetryQueue = async (queueId: string) => {
     setRetryingId(queueId);
@@ -60,14 +66,19 @@ export default function Receipts({ user, onOpenStudent }: ReceiptsProps) {
             {mockMode && ' · Test Receipt Mode is active (test receipts clearly labeled).'}
           </p>
         </div>
-        <button
-          onClick={load}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 self-start sm:self-auto"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <span className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1.5 font-medium">
+            Auto-refresh: 15s
+          </span>
+          <button
+            onClick={() => load(false)}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {error && (

@@ -241,8 +241,14 @@ async def list_students(
                        ) AS fee_verification_status
                 FROM students s
                 {consent_join}
-                LEFT JOIN google_contacts_sync gc
-                  ON RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10) = RIGHT(REGEXP_REPLACE(gc.phone, '[^0-9]', '', 'g'), 10)
+                LEFT JOIN LATERAL (
+                    SELECT sync_status, contact_name
+                    FROM google_contacts_sync gc_inner
+                    WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(gc_inner.phone, '[^0-9]', '', 'g'), 10)
+                    ORDER BY gc_inner.synced_at DESC
+                    LIMIT 1
+                ) gc ON TRUE
                 WHERE {where_sql}
                 ORDER BY s.updated_at DESC
                 LIMIT %s OFFSET %s
@@ -925,7 +931,9 @@ async def list_payments(
                 FROM payment_first_fee_seen pffs
                 LEFT JOIN students s ON s.ia_number = pffs.roll_no
                 WHERE (pffs.receipt_verification_status ILIKE '%%pending verification%%'
-                   OR pffs.receipt_verification_status ILIKE '%%decreased%%')
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                   OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%exceeds%%')
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
                 LIMIT 50

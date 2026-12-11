@@ -47,7 +47,12 @@ export async function apiFetch<T = any>(
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const resp = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const method = (options.method || 'GET').toUpperCase();
+  const resp = await fetch(`${API_BASE}${path}`, {
+    cache: method === 'GET' ? 'no-store' : options.cache,
+    ...options,
+    headers,
+  });
   const text = await resp.text();
   let data: any = {};
   try {

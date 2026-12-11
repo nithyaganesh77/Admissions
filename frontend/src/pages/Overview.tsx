@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { apiFetch, formatDateIN, formatINR, formatIST } from '../api';
+import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser, NavSection } from '../types';
 
 interface OverviewProps {
@@ -24,22 +25,27 @@ export default function Overview({ user, onOpenStudent, onNavigate }: OverviewPr
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    setLoading(true);
-    setError(null);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const res = await apiFetch('/dashboard/overview', user.token);
       setData(res);
+      setError(null);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load dashboard overview.');
+      if (!silent) {
+        setError(err?.message || 'Failed to load dashboard overview.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    load(false);
   }, [user.token]);
+
+  useAutoRefresh(() => load(true), 15000, Boolean(user?.token));
 
   if (loading && !data) {
     return (
@@ -75,13 +81,16 @@ export default function Overview({ user, onOpenStudent, onNavigate }: OverviewPr
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <span className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1.5 font-medium">
+            Auto-refresh: 15s
+          </span>
           {syncState?.last_poll_at && (
             <span className="text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
               Last Poll: {formatIST(syncState.last_poll_at)}
             </span>
           )}
           <button
-            onClick={load}
+            onClick={() => load(false)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
           >
@@ -183,7 +192,7 @@ export default function Overview({ user, onOpenStudent, onNavigate }: OverviewPr
                 <div className="mt-1 text-[11px] font-medium text-amber-700">
                   {item.last_verified_status === 'decreased_fee_paid'
                     ? 'Decreased fee_paid — manual verification required'
-                    : 'Payment recorded — receipt pending verification'}
+                    : item.last_verified_status || 'Payment recorded — receipt pending verification'}
                 </div>
               </button>
             ))}

@@ -13,6 +13,7 @@ Payment-First Automation Service (Railway PostgreSQL Read-Only).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -470,7 +471,18 @@ async def sync_confirmed_payments(
     skipped_historical = 0
     unchanged_fees = 0
     flagged_decreased_fees: list[dict[str, Any]] = []
+    flagged_overpaid_fees: list[dict[str, Any]] = []
+    row_errors: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
+
+    def _bump_fee_watermark(fee_id_val: int, roll_val: str) -> None:
+        if not _is_synthetic_roll(roll_val) and fee_id_val < 1_000_000:
+            with get_db_conn() as wconn:
+                with wconn.cursor() as wcur:
+                    wcur.execute(
+                        "UPDATE payment_first_sync_state SET last_synced_fee_id = GREATEST(last_synced_fee_id, %s) WHERE id = 1",
+                        (fee_id_val,),
+                    )
 
     # Sole detection phase: fees.fee_paid (students.roll_no = fees.roll_no) — strictly post-cutover new students ONLY
     for frow in fee_rows:
@@ -489,358 +501,429 @@ async def sync_confirmed_payments(
             continue
 
         curr_paid = int(f_paid or 0)
-        tot_fee_int = int(f_total or curr_paid)
+        tot_fee_int = int(f_total) if f_total is not None and int(f_total) > 0 else curr_paid
         if curr_paid <= 0:
             unchanged_fees += 1
             continue
 
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT fee_paid, previous_fee_paid, last_delta, receipt_verification_status FROM payment_first_fee_seen WHERE remote_fee_id = %s",
-                    (fid,),
-                )
-                seen_fee = cur.fetchone()
-                # Never allow synthetic/test high fee IDs to poison last_synced_fee_id
-                if not _is_synthetic_roll(r_no_str) and fid < 1_000_000:
+        try:
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE payment_first_sync_state SET last_synced_fee_id = GREATEST(last_synced_fee_id, %s) WHERE id = 1",
+                        "SELECT fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status FROM payment_first_fee_seen WHERE remote_fee_id = %s",
                         (fid,),
                     )
+                    seen_fee = cur.fetchone()
 
-        prev_paid = int(seen_fee["fee_paid"]) if seen_fee else 0
-        was_pending_fp_block = bool(
-            seen_fee
-            and seen_fee.get("receipt_verification_status") == "Payment recorded — receipt pending verification"
-        )
+            prev_paid = int(seen_fee["fee_paid"]) if seen_fee else 0
+            seen_status = str((seen_fee or {}).get("receipt_verification_status") or "")
+            was_pending_fp_block = bool(
+                seen_fee
+                and seen_status == "Payment recorded — receipt pending verification"
+            )
 
-        # Case: Decreased fee_paid -> flag for manual verification
-        if curr_paid < prev_paid:
-            delta = curr_paid - prev_paid
-            flag_msg = "Manual verification required — fee_paid decreased"
+            # Case: Overpayment / total_fee anomaly (fee_paid > total_fee in GenieCampus) -> flag safely without blocking other students
+            if tot_fee_int > 0 and curr_paid > tot_fee_int:
+                over_delta = curr_paid - prev_paid
+                over_msg = "Manual Verification Required (Paid exceeds total_fee)"
+                if (
+                    seen_fee
+                    and seen_status == over_msg
+                    and int(seen_fee.get("total_fee") or 0) == tot_fee_int
+                    and int(seen_fee.get("last_delta") or 0) == over_delta
+                ):
+                    _bump_fee_watermark(fid, r_no_str)
+                    unchanged_fees += 1
+                    continue
+
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO payment_first_fee_seen (remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (remote_fee_id) DO UPDATE
+                                SET previous_fee_paid = EXCLUDED.previous_fee_paid,
+                                    total_fee = EXCLUDED.total_fee,
+                                    last_delta = EXCLUDED.last_delta,
+                                    receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                    updated_at = NOW()
+                            """,
+                            (fid, r_no_str, prev_paid, prev_paid, tot_fee_int, over_delta, over_msg),
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO automation_logs (workflow_name, ia_number, status, error_message, metadata)
+                            VALUES ('payment_first_fee_sync', %s, 'error', %s, %s::jsonb)
+                            """,
+                            (
+                                r_no_str,
+                                f"Skipped fee_id={fid}: fee_paid ({curr_paid}) exceeds total_fee ({tot_fee_int}).",
+                                json.dumps({"fee_id": fid, "fee_paid": curr_paid, "total_fee": tot_fee_int}),
+                            ),
+                        )
+                _bump_fee_watermark(fid, r_no_str)
+                flagged_overpaid_fees.append(
+                    {
+                        "fee_id": fid,
+                        "ia_number": r_no_str,
+                        "fee_paid": curr_paid,
+                        "total_fee": tot_fee_int,
+                        "status": over_msg,
+                    }
+                )
+                continue
+
+            # Case: Decreased fee_paid -> flag for manual verification
+            if curr_paid < prev_paid:
+                delta = curr_paid - prev_paid
+                flag_msg = "Manual verification required — fee_paid decreased"
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO payment_first_fee_seen (remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (remote_fee_id) DO UPDATE
+                                SET last_delta = EXCLUDED.last_delta,
+                                    receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                    updated_at = NOW()
+                            """,
+                            (fid, r_no_str, prev_paid, prev_paid, tot_fee_int, delta, "Manual Verification Required"),
+                        )
+                        cur.execute(
+                            "UPDATE students SET onboarding_status = %s, updated_at = NOW() WHERE ia_number = %s",
+                            (flag_msg, r_no_str),
+                        )
+                _bump_fee_watermark(fid, r_no_str)
+                flagged_decreased_fees.append(
+                    {
+                        "fee_id": fid,
+                        "ia_number": r_no_str,
+                        "previous_fee_paid": prev_paid,
+                        "current_fee_paid": curr_paid,
+                        "delta": delta,
+                        "status": "Manual Verification Required",
+                    }
+                )
+                continue
+
+            # Case: Unchanged fee_paid -> sync next_due_date if updated, no duplicate document/contact/WA
+            if curr_paid == prev_paid and not was_pending_fp_block:
+                due_val = f_due.isoformat() if hasattr(f_due, "isoformat") else (str(f_due) if f_due else None)
+                bal_val = max(0, tot_fee_int - curr_paid)
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE students
+                            SET next_due_date = %s,
+                                updated_at = CASE WHEN next_due_date IS DISTINCT FROM %s THEN NOW() ELSE updated_at END
+                            WHERE ia_number = %s
+                              AND next_due_date IS DISTINCT FROM %s
+                            """,
+                            (None if bal_val <= 0 else due_val, None if bal_val <= 0 else due_val, r_no_str, None if bal_val <= 0 else due_val),
+                        )
+                _bump_fee_watermark(fid, r_no_str)
+                unchanged_fees += 1
+                continue
+
+            # Case: Positive fee_paid increase for a genuinely new post-cutover admission
+            prev_for_ack = 0 if (curr_paid == prev_paid and was_pending_fp_block) else prev_paid
+            new_payment_amt = curr_paid - prev_for_ack
+            event_ref = f"FEE-ACK-{fid}-{prev_for_ack}-TO-{curr_paid}"
+            subjects = fee_subjects_by_roll.get(r_no_str, [])
+            class_grade = str(s_cls or "10").strip()
+            board = str(s_brd or "CBSE").strip()
+            agreed_fee_val = float(tot_fee_int)
+            paid_amt_val = float(new_payment_amt)
+            next_due_str = f_due.isoformat() if hasattr(f_due, "isoformat") else (str(f_due) if f_due else None)
+            acad_year = resolve_batch_label(
+                batch=batch,
+                academic_year_from=year_from,
+                academic_year_to=year_to,
+            ) or None
+
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (r_no_str,))
+                    existing_student = cur.fetchone()
+                    cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (r_no_str,))
+                    existing_pay_cnt = int((cur.fetchone() or {}).get("cnt") or 0)
+                    cur.execute("SELECT 1 FROM payments WHERE transaction_ref = %s LIMIT 1", (event_ref,))
+                    event_already_recorded = cur.fetchone() is not None
+
+            if event_already_recorded:
+                _bump_fee_watermark(fid, r_no_str)
+                skipped += 1
+                continue
+
+            is_first_payment = existing_student is None or existing_pay_cnt == 0
+
+            if existing_student is None:
+                raw_parent_phone = str(s_phone or s_sec or "").strip()
+                prerecorded_consent = False
+                if raw_parent_phone:
+                    prerecorded_consent = _resolve_effective_whatsapp_consent(raw_parent_phone, False)
+
+                adm_res = confirm_admission_and_first_payment(
+                    {
+                        "ia_number": r_no,
+                        "student_name": s_name or "Student",
+                        "parent_name": s_pname or "Parent",
+                        "parent_phone": raw_parent_phone,
+                        "student_phone": _safe_optional_phone(s_sec),
+                        "class_grade": class_grade,
+                        "board": board,
+                        "subjects": subjects,
+                        "agreed_fee": agreed_fee_val,
+                        "paid_amount": float(curr_paid),
+                        "total_terms": 3,
+                        "next_due_date": next_due_str,
+                        "transaction_ref": event_ref,
+                        "idempotency_key": event_ref,
+                        "payment_method": "Cumulative Fee Sync",
+                        "admission_status": "Converted",
+                        "payment_verified": True,
+                        "whatsapp_consent": prerecorded_consent,
+                    }
+                )
+                student_row = adm_res["student"]
+                idempotent_pay = adm_res["idempotent_replay"]
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        if acad_year:
+                            cur.execute("UPDATE students SET academic_year = %s WHERE ia_number = %s", (acad_year, r_no))
+                        cur.execute(
+                            "UPDATE payments SET notes = %s WHERE transaction_ref = %s",
+                            ("Payment Acknowledgement (Cumulative Fee Sync)", event_ref),
+                        )
+            else:
+                new_bal = max(agreed_fee_val - float(curr_paid), 0.0)
+                new_pstat = "Paid" if new_bal <= 0 else "Partial"
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO payments (
+                                student_id, ia_number, installment_no, amount, payment_method,
+                                transaction_ref, verified, notes
+                            )
+                            VALUES (%s, %s, %s, %s, 'Cumulative Fee Sync', %s, TRUE, %s)
+                            ON CONFLICT (transaction_ref) DO NOTHING
+                            """,
+                            (
+                                existing_student["id"],
+                                r_no,
+                                existing_pay_cnt + 1,
+                                paid_amt_val,
+                                event_ref,
+                                "Payment Acknowledgement (Cumulative Fee Sync)",
+                            ),
+                        )
+                        cur.execute(
+                            """
+                            UPDATE students
+                            SET agreed_fee = %s,
+                                paid_amount = %s,
+                                payment_status = %s,
+                                next_due_date = %s,
+                                academic_year = COALESCE(%s, academic_year),
+                                onboarding_status = 'Completed',
+                                updated_at = NOW()
+                            WHERE ia_number = %s
+                            RETURNING *
+                            """,
+                            (agreed_fee_val, float(curr_paid), new_pstat, None if new_bal <= 0 else next_due_str, acad_year, r_no),
+                        )
+                        student_row = cur.fetchone()
+                idempotent_pay = False
+
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (student_row["ia_number"],))
+                    inst_no = int((cur.fetchone() or {}).get("cnt") or 1)
+
+            balance_val = float(
+                student_row["balance_fee"]
+                if student_row.get("balance_fee") is not None
+                else max(float(student_row["agreed_fee"]) - float(student_row["paid_amount"]), 0.0)
+            )
+
+            # Generate downloadable DocuMind payment acknowledgement using persistent local event ID
+            doc_id = ""
+            receipt_no = ""
+            pdf_url = ""
+            receipt_ok = False
+            if not idempotent_pay:
+                try:
+                    dm_resp = await dm.create_receipt(
+                        {
+                            "ia_number": student_row["ia_number"],
+                            "roll_number": student_row["ia_number"],
+                            "student_name": student_row["student_name"],
+                            "customer_name": student_row["parent_name"],
+                            "parent_phone": student_row["parent_phone"],
+                            "class_board": f"Class {student_row['class_grade']} - {student_row['board']}",
+                            "board": board,
+                            "class": class_grade,
+                            "subjects": ", ".join(subjects) if subjects else None,
+                            "academic_year": acad_year,
+                            "agreed_fee": float(student_row["agreed_fee"]),
+                            "previously_paid_amount": float(prev_for_ack),
+                            "newly_detected_payment_amount": paid_amt_val,
+                            "cumulative_paid_amount": float(curr_paid),
+                            "pending_balance": balance_val,
+                            "amount_paid": paid_amt_val,
+                            "total_paid_amount": float(student_row["paid_amount"]),
+                            "balance_fee": balance_val,
+                            "installment_number": inst_no,
+                            "automation_event_id": event_ref,
+                            "idempotency_key": event_ref,
+                            "payment_detection_timestamp": _format_observed_detection_ist(),
+                            "verification_status": "Cumulative Fee Sync",
+                            "document_type": "PAYMENT_ACKNOWLEDGEMENT",
+                            "next_due_date": next_due_str,
+                        }
+                    )
+                    doc_id = str(dm_resp.get("document_id") or "")
+                    receipt_no = str(
+                        dm_resp.get("receipt_number")
+                        or dm_resp.get("receipt_no")
+                        or dm_resp.get("invoice_number")
+                        or ""
+                    )
+                    pdf_url = str(dm_resp.get("receipt_pdf_url") or dm_resp.get("invoice_pdf_url") or "")
+                    receipt_ok = bool(doc_id or receipt_no)
+                    if receipt_ok:
+                        with get_db_conn() as conn:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    """
+                                    UPDATE payments
+                                    SET documind_document_id = %s,
+                                        documind_receipt_no = %s,
+                                        receipt_pdf_url = %s
+                                    WHERE transaction_ref = %s
+                                    """,
+                                    (doc_id or None, receipt_no or None, pdf_url or None, event_ref),
+                                )
+                                cur.execute(
+                                    """
+                                    UPDATE students
+                                    SET documind_document_id = %s,
+                                        documind_receipt_no = %s,
+                                        receipt_pdf_url = %s,
+                                        onboarding_status = 'Completed',
+                                        updated_at = NOW()
+                                    WHERE ia_number = %s
+                                    """,
+                                    (doc_id or None, receipt_no or None, pdf_url or None, student_row["ia_number"]),
+                                )
+                except Exception as dm_exc:
+                    enqueue_failed_receipt(
+                        ia_number=student_row["ia_number"],
+                        customer_name=student_row["parent_name"],
+                        customer_phone=student_row["parent_phone"],
+                        amount_paid=paid_amt_val,
+                        agreed_fee=float(student_row["agreed_fee"]),
+                        balance_fee=balance_val,
+                        total_terms=int(student_row.get("total_terms") or 3),
+                        transaction_ref=event_ref,
+                        installment_number=inst_no,
+                        error=dm_exc,
+                    )
+
+            ack_status = "Acknowledgement Issued" if receipt_ok else "Acknowledgement Queued (Retry Pending)"
             with get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO payment_first_fee_seen (remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status, updated_at)
+                        INSERT INTO payment_first_fee_seen (
+                            remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee,
+                            last_delta, receipt_verification_status, updated_at
+                        )
                         VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
                         ON CONFLICT (remote_fee_id) DO UPDATE
-                            SET last_delta = EXCLUDED.last_delta,
+                            SET fee_paid = EXCLUDED.fee_paid,
+                                previous_fee_paid = EXCLUDED.previous_fee_paid,
+                                total_fee = EXCLUDED.total_fee,
+                                last_delta = EXCLUDED.last_delta,
                                 receipt_verification_status = EXCLUDED.receipt_verification_status,
                                 updated_at = NOW()
                         """,
-                        (fid, r_no_str, prev_paid, prev_paid, tot_fee_int, delta, "Manual Verification Required"),
+                        (fid, r_no, curr_paid, prev_for_ack, tot_fee_int, new_payment_amt, ack_status),
                     )
+
+            if receipt_ok:
+                contact_status, wa_pdf_status, wa_status = await _complete_post_receipt_onboarding_with_pdf(
+                    student_row=student_row,
+                    subjects=subjects,
+                    year_from=year_from,
+                    year_to=year_to,
+                    batch=batch,
+                    is_first_payment=is_first_payment,
+                    doc_id=doc_id,
+                    receipt_no=receipt_no,
+                    event_ref=event_ref,
+                    payment_amount=paid_amt_val,
+                    balance_fee=balance_val,
+                    next_due_date=next_due_str,
+                    documind_client=dm,
+                    contacts_client=gc,
+                    whatsapp_client=wa,
+                )
+            else:
+                contact_status = "Held (Acknowledgement Pending)"
+                wa_pdf_status = "held_acknowledgement_pending"
+                wa_status = "held_acknowledgement_pending" if is_first_payment else "skipped_subsequent_payment"
+
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE students SET onboarding_status = %s, updated_at = NOW() WHERE ia_number = %s",
-                        (flag_msg, r_no_str),
+                        "UPDATE payment_first_sync_state SET synced_count = synced_count + 1 WHERE id = 1"
                     )
-            flagged_decreased_fees.append(
+            _bump_fee_watermark(fid, r_no_str)
+
+            processed += 1
+            results.append(
                 {
                     "fee_id": fid,
-                    "ia_number": r_no_str,
-                    "previous_fee_paid": prev_paid,
-                    "current_fee_paid": curr_paid,
-                    "delta": delta,
-                    "status": "Manual Verification Required",
+                    "ia_number": student_row["ia_number"],
+                    "event_ref": event_ref,
+                    "is_first_payment": is_first_payment,
+                    "new_payment": new_payment_amt,
+                    "receipt_no": receipt_no or None,
+                    "contact_sync_status": contact_status,
+                    "whatsapp_pdf_status": wa_pdf_status,
+                    "whatsapp_invite_status": wa_status,
+                    "balance_fee": balance_val,
                 }
             )
-            continue
-
-        # Case: Unchanged fee_paid -> sync next_due_date if updated, no duplicate document/contact/WA
-        if curr_paid == prev_paid and not was_pending_fp_block:
-            due_val = f_due.isoformat() if hasattr(f_due, "isoformat") else (str(f_due) if f_due else None)
-            bal_val = max(0, tot_fee_int - curr_paid)
-            with get_db_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        UPDATE students
-                        SET next_due_date = %s,
-                            updated_at = CASE WHEN next_due_date IS DISTINCT FROM %s THEN NOW() ELSE updated_at END
-                        WHERE ia_number = %s
-                          AND next_due_date IS DISTINCT FROM %s
-                        """,
-                        (None if bal_val <= 0 else due_val, None if bal_val <= 0 else due_val, r_no_str, None if bal_val <= 0 else due_val),
-                    )
-            unchanged_fees += 1
-            continue
-
-        # Case: Positive fee_paid increase for a genuinely new post-cutover admission
-        prev_for_ack = 0 if (curr_paid == prev_paid and was_pending_fp_block) else prev_paid
-        new_payment_amt = curr_paid - prev_for_ack
-        event_ref = f"FEE-ACK-{fid}-{prev_for_ack}-TO-{curr_paid}"
-        subjects = fee_subjects_by_roll.get(r_no_str, [])
-        class_grade = str(s_cls or "10").strip()
-        board = str(s_brd or "CBSE").strip()
-        agreed_fee_val = float(tot_fee_int)
-        paid_amt_val = float(new_payment_amt)
-        next_due_str = f_due.isoformat() if hasattr(f_due, "isoformat") else (str(f_due) if f_due else None)
-        acad_year = resolve_batch_label(
-            batch=batch,
-            academic_year_from=year_from,
-            academic_year_to=year_to,
-        ) or None
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM students WHERE ia_number = %s LIMIT 1", (r_no_str,))
-                existing_student = cur.fetchone()
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (r_no_str,))
-                existing_pay_cnt = int((cur.fetchone() or {}).get("cnt") or 0)
-                cur.execute("SELECT 1 FROM payments WHERE transaction_ref = %s LIMIT 1", (event_ref,))
-                event_already_recorded = cur.fetchone() is not None
-
-        if event_already_recorded:
-            skipped += 1
-            continue
-
-        is_first_payment = existing_student is None or existing_pay_cnt == 0
-
-        if existing_student is None:
-            raw_parent_phone = str(s_phone or s_sec or "").strip()
-            prerecorded_consent = False
-            if raw_parent_phone:
-                prerecorded_consent = _resolve_effective_whatsapp_consent(raw_parent_phone, False)
-
-            adm_res = confirm_admission_and_first_payment(
-                {
-                    "ia_number": r_no,
-                    "student_name": s_name or "Student",
-                    "parent_name": s_pname or "Parent",
-                    "parent_phone": raw_parent_phone,
-                    "student_phone": _safe_optional_phone(s_sec),
-                    "class_grade": class_grade,
-                    "board": board,
-                    "subjects": subjects,
-                    "agreed_fee": agreed_fee_val,
-                    "paid_amount": float(curr_paid),
-                    "total_terms": 3,
-                    "next_due_date": next_due_str,
-                    "transaction_ref": event_ref,
-                    "idempotency_key": event_ref,
-                    "payment_method": "Cumulative Fee Sync",
-                    "admission_status": "Converted",
-                    "payment_verified": True,
-                    "whatsapp_consent": prerecorded_consent,
-                }
-            )
-            student_row = adm_res["student"]
-            idempotent_pay = adm_res["idempotent_replay"]
-            with get_db_conn() as conn:
-                with conn.cursor() as cur:
-                    if acad_year:
-                        cur.execute("UPDATE students SET academic_year = %s WHERE ia_number = %s", (acad_year, r_no))
-                    cur.execute(
-                        "UPDATE payments SET notes = %s WHERE transaction_ref = %s",
-                        ("Payment Acknowledgement (Cumulative Fee Sync)", event_ref),
-                    )
-        else:
-            new_bal = max(agreed_fee_val - float(curr_paid), 0.0)
-            new_pstat = "Paid" if new_bal <= 0 else "Partial"
-            with get_db_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO payments (
-                            student_id, ia_number, installment_no, amount, payment_method,
-                            transaction_ref, verified, notes
-                        )
-                        VALUES (%s, %s, %s, %s, 'Cumulative Fee Sync', %s, TRUE, %s)
-                        ON CONFLICT (transaction_ref) DO NOTHING
-                        """,
-                        (
-                            existing_student["id"],
-                            r_no,
-                            existing_pay_cnt + 1,
-                            paid_amt_val,
-                            event_ref,
-                            "Payment Acknowledgement (Cumulative Fee Sync)",
-                        ),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE students
-                        SET agreed_fee = %s,
-                            paid_amount = %s,
-                            payment_status = %s,
-                            next_due_date = %s,
-                            academic_year = COALESCE(%s, academic_year),
-                            onboarding_status = 'Completed',
-                            updated_at = NOW()
-                        WHERE ia_number = %s
-                        RETURNING *
-                        """,
-                        (agreed_fee_val, float(curr_paid), new_pstat, None if new_bal <= 0 else next_due_str, acad_year, r_no),
-                    )
-                    student_row = cur.fetchone()
-            idempotent_pay = False
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM payments WHERE ia_number = %s", (student_row["ia_number"],))
-                inst_no = int((cur.fetchone() or {}).get("cnt") or 1)
-
-        balance_val = float(
-            student_row["balance_fee"]
-            if student_row.get("balance_fee") is not None
-            else max(float(student_row["agreed_fee"]) - float(student_row["paid_amount"]), 0.0)
-        )
-
-        # Generate downloadable DocuMind payment acknowledgement using persistent local event ID
-        doc_id = ""
-        receipt_no = ""
-        pdf_url = ""
-        receipt_ok = False
-        if not idempotent_pay:
+        except Exception as row_exc:
+            logger.exception("Payment sync row error for roll_no=%s fee_id=%s: %s", r_no_str, fid, row_exc)
+            row_errors.append({"fee_id": fid, "ia_number": r_no_str, "error": str(row_exc)[:240]})
             try:
-                dm_resp = await dm.create_receipt(
-                    {
-                        "ia_number": student_row["ia_number"],
-                        "roll_number": student_row["ia_number"],
-                        "student_name": student_row["student_name"],
-                        "customer_name": student_row["parent_name"],
-                        "parent_phone": student_row["parent_phone"],
-                        "class_board": f"Class {student_row['class_grade']} - {student_row['board']}",
-                        "board": board,
-                        "class": class_grade,
-                        "subjects": ", ".join(subjects) if subjects else None,
-                        "academic_year": acad_year,
-                        "agreed_fee": float(student_row["agreed_fee"]),
-                        "previously_paid_amount": float(prev_for_ack),
-                        "newly_detected_payment_amount": paid_amt_val,
-                        "cumulative_paid_amount": float(curr_paid),
-                        "pending_balance": balance_val,
-                        "amount_paid": paid_amt_val,
-                        "total_paid_amount": float(student_row["paid_amount"]),
-                        "balance_fee": balance_val,
-                        "installment_number": inst_no,
-                        "automation_event_id": event_ref,
-                        "idempotency_key": event_ref,
-                        "payment_detection_timestamp": _format_observed_detection_ist(),
-                        "verification_status": "Cumulative Fee Sync",
-                        "document_type": "PAYMENT_ACKNOWLEDGEMENT",
-                        "next_due_date": next_due_str,
-                    }
-                )
-                doc_id = str(dm_resp.get("document_id") or "")
-                receipt_no = str(
-                    dm_resp.get("receipt_number")
-                    or dm_resp.get("receipt_no")
-                    or dm_resp.get("invoice_number")
-                    or ""
-                )
-                pdf_url = str(dm_resp.get("receipt_pdf_url") or dm_resp.get("invoice_pdf_url") or "")
-                receipt_ok = bool(doc_id or receipt_no)
-                if receipt_ok:
-                    with get_db_conn() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                """
-                                UPDATE payments
-                                SET documind_document_id = %s,
-                                    documind_receipt_no = %s,
-                                    receipt_pdf_url = %s
-                                WHERE transaction_ref = %s
-                                """,
-                                (doc_id or None, receipt_no or None, pdf_url or None, event_ref),
-                            )
-                            cur.execute(
-                                """
-                                UPDATE students
-                                SET documind_document_id = %s,
-                                    documind_receipt_no = %s,
-                                    receipt_pdf_url = %s,
-                                    onboarding_status = 'Completed',
-                                    updated_at = NOW()
-                                WHERE ia_number = %s
-                                """,
-                                (doc_id or None, receipt_no or None, pdf_url or None, student_row["ia_number"]),
-                            )
-            except Exception as dm_exc:
-                enqueue_failed_receipt(
-                    ia_number=student_row["ia_number"],
-                    customer_name=student_row["parent_name"],
-                    customer_phone=student_row["parent_phone"],
-                    amount_paid=paid_amt_val,
-                    agreed_fee=float(student_row["agreed_fee"]),
-                    balance_fee=balance_val,
-                    total_terms=int(student_row.get("total_terms") or 3),
-                    transaction_ref=event_ref,
-                    installment_number=inst_no,
-                    error=dm_exc,
-                )
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO automation_logs (workflow_name, ia_number, status, error_message, metadata)
+                            VALUES ('payment_first_fee_sync', %s, 'error', %s, %s::jsonb)
+                            """,
+                            (r_no_str, str(row_exc)[:500], json.dumps({"fee_id": fid})),
+                        )
+            except Exception as log_exc:
+                logger.warning("Failed to persist payment sync row error log for %s: %s", r_no_str, log_exc)
+            continue
 
-        ack_status = "Acknowledgement Issued" if receipt_ok else "Acknowledgement Queued (Retry Pending)"
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO payment_first_fee_seen (
-                        remote_fee_id, roll_no, fee_paid, previous_fee_paid, total_fee,
-                        last_delta, receipt_verification_status, updated_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (remote_fee_id) DO UPDATE
-                        SET fee_paid = EXCLUDED.fee_paid,
-                            previous_fee_paid = EXCLUDED.previous_fee_paid,
-                            total_fee = EXCLUDED.total_fee,
-                            last_delta = EXCLUDED.last_delta,
-                            receipt_verification_status = EXCLUDED.receipt_verification_status,
-                            updated_at = NOW()
-                    """,
-                    (fid, r_no, curr_paid, prev_for_ack, tot_fee_int, new_payment_amt, ack_status),
-                )
-
-        if receipt_ok:
-            contact_status, wa_pdf_status, wa_status = await _complete_post_receipt_onboarding_with_pdf(
-                student_row=student_row,
-                subjects=subjects,
-                year_from=year_from,
-                year_to=year_to,
-                batch=batch,
-                is_first_payment=is_first_payment,
-                doc_id=doc_id,
-                receipt_no=receipt_no,
-                event_ref=event_ref,
-                payment_amount=paid_amt_val,
-                balance_fee=balance_val,
-                next_due_date=next_due_str,
-                documind_client=dm,
-                contacts_client=gc,
-                whatsapp_client=wa,
-            )
-        else:
-            contact_status = "Held (Acknowledgement Pending)"
-            wa_pdf_status = "held_acknowledgement_pending"
-            wa_status = "held_acknowledgement_pending" if is_first_payment else "skipped_subsequent_payment"
-
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE payment_first_sync_state SET synced_count = synced_count + 1 WHERE id = 1"
-                )
-
-        processed += 1
-        results.append(
-            {
-                "fee_id": fid,
-                "ia_number": student_row["ia_number"],
-                "event_ref": event_ref,
-                "is_first_payment": is_first_payment,
-                "new_payment": new_payment_amt,
-                "receipt_no": receipt_no or None,
-                "contact_sync_status": contact_status,
-                "whatsapp_pdf_status": wa_pdf_status,
-                "whatsapp_invite_status": wa_status,
-                "balance_fee": balance_val,
-            }
-        )
-
+    sync_status_val = "PARTIAL_ERROR" if row_errors else "OK"
+    sync_err_val = "; ".join(f"{e['ia_number']}: {e['error']}" for e in row_errors)[:500] if row_errors else None
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE payment_first_sync_state SET last_run_at = NOW(), last_status = 'OK', last_error = NULL WHERE id = 1"
+                "UPDATE payment_first_sync_state SET last_run_at = NOW(), last_status = %s, last_error = %s WHERE id = 1",
+                (sync_status_val, sync_err_val),
             )
 
     retried_contacts = await retry_failed_google_contacts(
@@ -850,7 +933,7 @@ async def sync_confirmed_payments(
         allowed_rolls=allowed_rolls,
     )
     return {
-        "status": "ok",
+        "status": "partial_error" if row_errors else "ok",
         "test_only": test_only,
         "new_payments": processed,
         "skipped_duplicates": skipped,
@@ -858,6 +941,8 @@ async def sync_confirmed_payments(
         "skipped_historical": skipped_historical,
         "unchanged_fees": unchanged_fees,
         "flagged_decreased_fees": flagged_decreased_fees,
+        "flagged_overpaid_fees": flagged_overpaid_fees,
+        "row_errors": row_errors,
         "retried_contacts": retried_contacts,
         "results": results,
     }

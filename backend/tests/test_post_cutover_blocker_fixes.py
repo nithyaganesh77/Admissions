@@ -625,3 +625,169 @@ def test_bulk_whatsapp_consent_opt_out_and_pending_pdf_dispatch(monkeypatch):
                 for ph in (s1_phone, s2_phone, opt_phone, pre_phone):
                     cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (ph,))
                     cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (ph,))
+
+
+def test_overpaid_fee_isolation_recovery_and_nocache_headers(monkeypatch):
+    """
+    Verify that a GenieCampus fee anomaly (fee_paid > total_fee) never crashes sync_confirmed_payments()
+    or blocks subsequent eligible new students, surfaces visibly in dashboard verification alerts,
+    recovers automatically when total_fee is corrected, and all /api/v1 GETs send Cache-Control: no-store.
+    """
+    import asyncio
+    from integrations.documind import DocuMindClient
+    from integrations.whatsapp import WhatsAppClient
+
+    tag = uuid.uuid4().hex[:6].upper()
+    bad_fid = 99985000 + int(uuid.uuid4().int % 9000)
+    ok_fid = bad_fid + 1
+    bad_roll = f"IA-OVER-{tag}"
+    ok_roll = f"IA-NEXT-{tag}"
+    bad_phone = f"+9191{str(uuid.uuid4().int)[:8]}"
+    ok_phone = f"+9190{str(uuid.uuid4().int)[:8]}"
+
+    fixed_total = {"val": 1085}
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM payment_first_sync_state WHERE id = 1")
+            orig_sync = cur.fetchone()
+
+    class _FakeCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql, params=None):
+            if "FROM public.students s" in sql and "JOIN public.fees f" in sql:
+                self._rows = [
+                    (
+                        bad_fid, bad_roll, fixed_total["val"], 15646, None,
+                        "Overpaid Student", "12", "ICSE", bad_phone, "Bad Parent", None,
+                        "Regular Batch", "2027", "2028",
+                    ),
+                    (
+                        ok_fid, ok_roll, 185535, 858, None,
+                        "Valid Next Student", "10", "CBSE", ok_phone, "Valid Parent", None,
+                        "Regular Batch", "2027", "2028",
+                    ),
+                ]
+            elif "FROM public.student_subjects" in sql:
+                self._rows = [("Mathematics",), ("Physics",)]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return self._rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _StubGC:
+        async def sync_contact(self, **kwargs):
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO google_contacts_sync (phone, contact_name, resource_name, sync_status, synced_at)
+                        VALUES (%s, %s, %s, 'Saved to Google Contacts', NOW())
+                        ON CONFLICT (phone) DO UPDATE SET sync_status = EXCLUDED.sync_status, synced_at = NOW()
+                        """,
+                        (kwargs["raw_phone"], kwargs["name"], f"people/{tag}"),
+                    )
+            return {"status": "Saved to Google Contacts", "resource_name": f"people/{tag}"}
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "documind_mode", "mock")
+    monkeypatch.setattr(settings, "whatsapp_mode", "mock")
+    monkeypatch.setattr(settings, "geniecampus_payment_test_only", True)
+    monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", f"{bad_roll},{ok_roll}")
+
+    try:
+        res1 = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=DocuMindClient(),
+                contacts_client=_StubGC(),
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res1["status"] == "ok"
+        assert res1["new_payments"] == 1
+        assert len(res1["flagged_overpaid_fees"]) == 1
+        assert res1["flagged_overpaid_fees"][0]["ia_number"] == bad_roll
+
+        # Subsequent valid student must be persisted & visible immediately
+        r_stu = client.get(f"/api/v1/students?q={ok_roll}", headers=_admin_hdr())
+        assert r_stu.status_code == 200
+        assert "no-store" in r_stu.headers.get("cache-control", "").lower()
+        assert any(item["ia_number"] == ok_roll and item["paid_amount"] == 858.0 for item in r_stu.json()["items"])
+
+        # Overview & Payments expose both the valid student and the overpaid manual verification alert + no-store headers
+        r_ov = client.get("/api/v1/dashboard/overview", headers=_admin_hdr())
+        assert r_ov.status_code == 200
+        assert "no-store" in r_ov.headers.get("cache-control", "").lower()
+        assert any(v["roll_no"] == bad_roll for v in r_ov.json()["pending_verifications"])
+
+        r_pay = client.get("/api/v1/payments", headers=_admin_hdr())
+        assert r_pay.status_code == 200
+        assert "no-store" in r_pay.headers.get("cache-control", "").lower()
+        assert any(d["ia_number"] == bad_roll for d in r_pay.json()["detected_increases"])
+
+        # When GenieCampus corrects total_fee >= fee_paid, next poll automatically recovers bad_roll
+        fixed_total["val"] = 24000
+        res2 = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=DocuMindClient(),
+                contacts_client=_StubGC(),
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res2["new_payments"] == 1
+        r_bad = client.get(f"/api/v1/students?q={bad_roll}", headers=_admin_hdr())
+        assert r_bad.status_code == 200
+        assert any(item["ia_number"] == bad_roll and item["paid_amount"] == 15646.0 for item in r_bad.json()["items"])
+    finally:
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                for rn in (bad_roll, ok_roll):
+                    cur.execute("DELETE FROM automation_logs WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM billing_queue WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM payment_first_fee_seen WHERE roll_no = %s", (rn,))
+                    cur.execute("DELETE FROM payments WHERE ia_number = %s", (rn,))
+                    cur.execute("DELETE FROM students WHERE ia_number = %s", (rn,))
+                for ph in (bad_phone, ok_phone):
+                    cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (ph,))
+                    cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (ph,))
+                cur.execute(
+                    """
+                    UPDATE payment_first_sync_state
+                    SET last_synced_fee_id = %s,
+                        last_synced_payment_id = %s,
+                        last_run_at = %s,
+                        last_status = %s,
+                        synced_count = %s
+                    WHERE id = 1
+                    """,
+                    (
+                        orig_sync["last_synced_fee_id"],
+                        orig_sync["last_synced_payment_id"],
+                        orig_sync["last_run_at"],
+                        orig_sync["last_status"],
+                        orig_sync["synced_count"],
+                    ),
+                )

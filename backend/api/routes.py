@@ -700,7 +700,9 @@ async def dashboard_overview(period: str = "monthly"):
             cur.execute(
                 """
                 SELECT COUNT(*) FILTER (WHERE pffs.receipt_verification_status ILIKE '%%pending verification%%') AS pending_verification,
-                       COUNT(*) FILTER (WHERE pffs.receipt_verification_status ILIKE '%%decreased%%') AS decreased_fee
+                       COUNT(*) FILTER (WHERE pffs.receipt_verification_status ILIKE '%%decreased%%'
+                                          OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
+                                          OR pffs.receipt_verification_status ILIKE '%%exceeds%%') AS decreased_fee
                 FROM payment_first_fee_seen pffs
                 WHERE NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 """
@@ -752,7 +754,9 @@ async def dashboard_overview(period: str = "monthly"):
                 FROM payment_first_fee_seen pffs
                 LEFT JOIN students s ON s.ia_number = pffs.roll_no
                 WHERE (pffs.receipt_verification_status ILIKE '%%pending verification%%'
-                   OR pffs.receipt_verification_status ILIKE '%%decreased%%')
+                   OR pffs.receipt_verification_status ILIKE '%%decreased%%'
+                   OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
+                   OR pffs.receipt_verification_status ILIKE '%%exceeds%%')
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
                 LIMIT 50

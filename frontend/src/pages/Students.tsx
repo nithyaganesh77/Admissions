@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ChevronLeft, ChevronRight, MessageSquare, Search, Users } from 'lucide-react';
+import { CheckCircle2, ChevronLeft, ChevronRight, MessageSquare, RefreshCw, Search, Users } from 'lucide-react';
 import { apiFetch, formatDateIN, formatINR } from '../api';
+import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser, StudentRow } from '../types';
 
 interface StudentsProps {
@@ -35,9 +36,9 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
 
   const canManageConsent = user.role === 'admin' || user.role === 'counselor';
 
-  const load = async (targetPage = page) => {
-    setLoading(true);
-    setError(null);
+  const load = async (targetPage = page, silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const params = new URLSearchParams({
         page: String(targetPage),
@@ -51,22 +52,37 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       if (academicYear !== 'All') params.set('academic_year', academicYear);
 
       const res = await apiFetch(`/students?${params.toString()}`, user.token);
-      setItems(res.items || []);
+      const nextItems: StudentRow[] = res.items || [];
+      setItems(nextItems);
       setTotal(res.total || 0);
       setPendingConsentCount(res.pending_consent_count || 0);
-      setSelectedIas([]);
+      if (silent) {
+        const selectableSet = new Set(
+          nextItems
+            .filter((s) => !s.is_historical_student && !s.whatsapp_opt_out && !s.whatsapp_consent)
+            .map((s) => s.ia_number)
+        );
+        setSelectedIas((prev) => prev.filter((id) => selectableSet.has(id)));
+      } else {
+        setSelectedIas([]);
+      }
       if (res.filters) setFilterOpts(res.filters);
+      setError(null);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load students.');
+      if (!silent) {
+        setError(err?.message || 'Failed to load students.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load(1);
+    load(1, false);
     setPage(1);
   }, [board, classGrade, paymentStatus, consentStatus, academicYear]);
+
+  useAutoRefresh(() => load(page, true), 15000, Boolean(user?.token));
 
   const selectablePending = items.filter(
     (s) => !s.is_historical_student && !s.whatsapp_opt_out && !s.whatsapp_consent
@@ -134,7 +150,21 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
             Students appear automatically after their first positive payment in GenieCampus.
           </p>
         </div>
-        <div className="text-xs text-slate-500 font-medium">{total} student(s)</div>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 font-medium">
+            Auto-refresh: 15s
+          </span>
+          <span className="text-xs text-slate-500 font-medium">{total} student(s)</span>
+          <button
+            type="button"
+            onClick={() => load(page, false)}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Search & Filters */}
@@ -452,11 +482,15 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                             )}
                           </>
                         )}
-                        {s.whatsapp_group_invite_status === 'pending_group_configuration' && (
+                        {s.whatsapp_group_invite_status === 'pending_group_configuration' ? (
                           <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-medium">
                             Group Link Needed
                           </span>
-                        )}
+                        ) : s.whatsapp_group_invite_status ? (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
+                            Group: {s.whatsapp_group_invite_status}
+                          </span>
+                        ) : null}
                       </div>
                     </td>
                   </tr>

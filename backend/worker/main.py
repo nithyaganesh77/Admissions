@@ -443,8 +443,10 @@ async def worker_loop(install_signal_handlers: bool = True) -> None:
 
             now_mono = loop.time()
             if settings.geniecampus_payment_sync_enabled and now_mono >= next_poll_monotonic:
-                await run_poll_cycle(worker_id, interval)
-                next_poll_monotonic = loop.time() + interval
+                try:
+                    await run_poll_cycle(worker_id, interval)
+                finally:
+                    next_poll_monotonic = loop.time() + interval
             else:
                 update_worker_state(worker_id=worker_id, status="idle")
         except Exception as exc:

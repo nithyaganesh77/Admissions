@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, CreditCard, Search } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, CreditCard, RefreshCw, Search } from 'lucide-react';
 import { apiFetch, formatINR, formatIST } from '../api';
+import { useAutoRefresh } from '../hooks/useAutoRefresh';
 import { AuthUser, DetectedIncreaseRow, PaymentRow } from '../types';
 
 interface PaymentsProps {
@@ -19,9 +20,9 @@ export default function Payments({ user, onOpenStudent }: PaymentsProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async (targetPage = page) => {
-    setLoading(true);
-    setError(null);
+  const load = async (targetPage = page, silent = false) => {
+    if (!silent) setLoading(true);
+    if (!silent) setError(null);
     try {
       const params = new URLSearchParams({
         page: String(targetPage),
@@ -33,17 +34,22 @@ export default function Payments({ user, onOpenStudent }: PaymentsProps) {
       setItems(res.items || []);
       setDetected(res.detected_increases || []);
       setTotal(res.total || 0);
+      setError(null);
     } catch (err: any) {
-      setError(err?.message || 'Failed to load payments.');
+      if (!silent) {
+        setError(err?.message || 'Failed to load payments.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    load(1);
+    load(1, false);
     setPage(1);
   }, [status]);
+
+  useAutoRefresh(() => load(page, true), 15000, Boolean(user?.token));
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -65,7 +71,21 @@ export default function Payments({ user, onOpenStudent }: PaymentsProps) {
             Distinguishes verified transactions from cumulative fee increases awaiting transaction confirmation.
           </p>
         </div>
-        <div className="text-xs text-slate-500 font-medium">{total} verified record(s)</div>
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 font-medium">
+            Auto-refresh: 15s
+          </span>
+          <div className="text-xs text-slate-500 font-medium">{total} verified record(s)</div>
+          <button
+            type="button"
+            onClick={() => load(page, false)}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Detected Cumulative Increases / Decreased Alerts */}
@@ -107,7 +127,7 @@ export default function Payments({ user, onOpenStudent }: PaymentsProps) {
                       >
                         {d.last_verified_status === 'decreased_fee_paid'
                           ? 'Decreased Amount — Manual Check'
-                          : 'Detected Cumulative Increase'}
+                          : d.last_verified_status || 'Detected Cumulative Increase'}
                       </span>
                     </td>
                     <td className="px-3 py-2 text-right">{formatINR(d.previous_fee_paid)}</td>
