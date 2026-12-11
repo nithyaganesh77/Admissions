@@ -590,6 +590,7 @@ async def list_payments(
 
     conditions = [
         "p.demo_run_id IS NULL",
+        "s.demo_run_id IS NULL",
         "COALESCE(s.is_historical, FALSE) = FALSE",
         "NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = p.ia_number)",
     ]
