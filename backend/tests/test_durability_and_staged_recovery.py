@@ -313,12 +313,12 @@ def test_uncertain_whatsapp_reconciliation_bounded_retries_and_worker_resume(mon
             cur.execute(
                 """
                 INSERT INTO students (
-                    ia_number, student_name, parent_name, class_grade, board,
+                    ia_number, student_name, parent_name, class_grade, board, subjects, academic_year,
                     parent_phone, gross_fee, discount_amount, agreed_fee, paid_amount,
                     total_terms, admission_status, payment_status, onboarding_status,
                     documind_document_id, documind_receipt_no, whatsapp_consent, is_historical
                 )
-                VALUES (%s, 'Reconcile Student', 'Reconcile Parent', '10', 'ICSE',
+                VALUES (%s, 'Reconcile Student', 'Reconcile Parent', '10', 'ICSE', ARRAY['Physics'], '26-27',
                         %s, 30000, 0, 30000, 12000, 3, 'Converted', 'Partial', 'Completed',
                         'mock-doc-recon', 'MOCK-ACK-RECON', TRUE, FALSE)
                 RETURNING id
@@ -402,7 +402,8 @@ def test_uncertain_whatsapp_reconciliation_bounded_retries_and_worker_resume(mon
                 assert cur.fetchone()["status"] == "delivered"
 
         # Step C: Worker execute_job('post_receipt_onboarding') works cleanly with unified signature
-        # and delivers PDF even when ICSE Class 10 has no active group link!
+        # and delivers PDF even when ICSE Class 10 has no active group link, while durably
+        # storing 'pending_group_configuration' so configuring a real group link later auto-sends once!
         monkeypatch.setattr(settings, "google_contacts_mode", "mock")
         monkeypatch.setattr(settings, "google_contacts_production_enabled", True)
         asyncio.run(
@@ -415,12 +416,124 @@ def test_uncertain_whatsapp_reconciliation_bounded_retries_and_worker_resume(mon
                 }
             )
         )
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status FROM whatsapp_group_invite_log WHERE ia_number = %s",
+                    (syn_roll,),
+                )
+                inv_row = cur.fetchone()
+                assert inv_row is not None and inv_row["status"] == "pending_group_configuration"
+
+        # Now staff configures a real ICSE Class 10 Physics group via /api/v1/groups -> pending invite auto-processes!
+        from fastapi.testclient import TestClient
+        from api.main import app
+        from api.security import create_access_token
+        from services.payment_first_sync_service import process_pending_group_invitations
+
+        admin_hdr = {"Authorization": f"Bearer {create_access_token('admin', 'admin')}"}
+        tc = TestClient(app)
+        real_grp_link = f"https://chat.whatsapp.com/RealICSE10P{uuid.uuid4().hex[:6]}"
+        r_grp = tc.post(
+            "/api/v1/groups",
+            headers=admin_hdr,
+            json={
+                "board": "ICSE",
+                "class_grade": "10",
+                "subject": "Physics",
+                "batch": "26-27",
+                "group_name": "ICSE 10 Physics 26-27 Test",
+                "group_invite_link": real_grp_link,
+                "is_active": True,
+            },
+        )
+        assert r_grp.status_code == 200
+        tmp_gid = r_grp.json()["group"]["id"]
+        try:
+            # Verify pending invitation was processed once & marked sent, and repeating never duplicates
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status FROM whatsapp_group_invite_log WHERE ia_number = %s",
+                        (syn_roll,),
+                    )
+                    assert cur.fetchone()["status"] == "sent"
+            r_pend_dup = asyncio.run(process_pending_group_invitations())
+            assert not any(x.get("ia_number") == syn_roll for x in r_pend_dup["results"])
+        finally:
+            tc.delete(f"/api/v1/groups/{tmp_gid}", headers=admin_hdr)
     finally:
         with get_db_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute("DELETE FROM whatsapp_group_invite_log WHERE ia_number = %s", (syn_roll,))
                 cur.execute("DELETE FROM whatsapp_webhook_events WHERE wamid = %s", (uncertain_wamid,))
                 cur.execute("DELETE FROM whatsapp_outbox WHERE ia_number = %s", (syn_roll,))
                 cur.execute("DELETE FROM whatsapp_consent_records WHERE phone = %s", (syn_phone,))
                 cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (syn_phone,))
                 cur.execute("DELETE FROM payments WHERE ia_number = %s", (syn_roll,))
                 cur.execute("DELETE FROM students WHERE ia_number = %s", (syn_roll,))
+
+
+def test_google_contacts_create_performs_api_readback_verification(monkeypatch):
+    from unittest.mock import patch
+    import httpx
+    from integrations.google_contacts import GoogleContactsClient
+
+    phone = f"+9193{str(uuid.uuid4().int)[:8]}"
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, payload, status_code=200):
+            self._payload = payload
+            self.status_code = status_code
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    "err", request=httpx.Request("GET", "https://example.com"), response=self
+                )
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def request(self, method, url, **kwargs):
+            calls.append((method, url))
+            if "searchContacts" in url:
+                return _FakeResp({"results": []})
+            if "createContact" in url:
+                return _FakeResp({"resourceName": "people/c999888777"})
+            if "people/c999888777" in url:
+                return _FakeResp(
+                    {
+                        "resourceName": "people/c999888777",
+                        "names": [{"displayName": "Arjun CBSE 10P 26-27"}],
+                        "phoneNumbers": [{"value": phone}],
+                    }
+                )
+            return _FakeResp({})
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "google_contacts_mode", "google_people_api")
+    gc = GoogleContactsClient()
+    monkeypatch.setattr(gc, "_get_access_token", lambda: asyncio.sleep(0, result="dummy-oauth-tok"))
+
+    with patch("integrations.google_contacts.httpx.AsyncClient", _FakeAsyncClient):
+        try:
+            res = asyncio.run(gc.sync_contact("Arjun CBSE 10P 26-27", phone))
+            assert res["status"] == "Saved to Google Contacts"
+            assert res["resource_name"] == "people/c999888777"
+            assert ("GET", "https://people.googleapis.com/v1/people/c999888777") in calls
+        finally:
+            with get_db_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM google_contacts_sync WHERE phone = %s", (phone,))

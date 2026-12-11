@@ -24,6 +24,7 @@ from api.db import get_db_conn
 from services.billing_queue_service import retry_due_billing_items
 from services.payment_first_sync_service import (
     is_historical_student,
+    process_pending_group_invitations,
     reconcile_and_retry_whatsapp_outbox,
     resume_post_receipt_onboarding,
     retry_failed_google_contacts,
@@ -374,6 +375,12 @@ async def run_recovery_sweep() -> dict[str, Any]:
     except Exception as exc:
         logger.warning("Recovery sweep whatsapp_outbox error: %s", exc)
         summary["whatsapp_outbox"] = {"error": str(exc)[:200]}
+
+    try:
+        summary["pending_group_invitations"] = await process_pending_group_invitations()
+    except Exception as exc:
+        logger.warning("Recovery sweep pending_group_invitations error: %s", exc)
+        summary["pending_group_invitations"] = {"error": str(exc)[:200]}
     return summary
 
 

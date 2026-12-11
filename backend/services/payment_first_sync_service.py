@@ -28,7 +28,7 @@ from integrations.whatsapp import WhatsAppClient
 from api.security import generate_activation_token, mask_phone, sanitize_text
 from services.admission_service import confirm_admission_and_first_payment, record_subsequent_installment
 from services.billing_queue_service import enqueue_failed_receipt
-from services.group_directory_service import resolve_batch_label
+from services.group_directory_service import normalize_board_name, resolve_batch_label
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _SYNTHETIC_ROLL_PREFIXES = ("IA-TEST", "IA-DUMMY", "IA-DMVERIFY", "IA-SIM", "IA-PR-", "PYTEST", "IA-HIST-", "IA-PDFTEST", "IA64278", "IA74278")
@@ -1189,20 +1189,24 @@ async def _complete_post_receipt_onboarding_with_pdf(
             from services.group_directory_service import find_matching_group, resolve_batch_label, subject_candidates
 
             subj_code, _ = subject_candidates(subjects)
+            canonical_board = normalize_board_name(board) or board
             resolved_batch = resolve_batch_label(
                 batch=batch,
                 academic_year_from=year_from,
                 academic_year_to=year_to,
                 academic_year=student_row.get("academic_year"),
             )
-            group_key = f"{board}|{class_grade}|{subj_code}|{resolved_batch}".lower()
+            group_key = f"{canonical_board}|{class_grade}|{subj_code}|{resolved_batch}".lower()
             with get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
+                        "SELECT status FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
                         (student_row["ia_number"], group_key),
                     )
-                    already_invited = cur.fetchone() is not None
+                    existing_inv = cur.fetchone()
+                    already_invited = bool(
+                        existing_inv and existing_inv["status"] in ("sent", "mock_sent", "api_accepted")
+                    )
                     grp_row = find_matching_group(
                         cur,
                         board=board,
@@ -1219,13 +1223,27 @@ async def _complete_post_receipt_onboarding_with_pdf(
                 wa_status = "skipped_already_invited"
             elif not grp_row or not grp_row.get("group_invite_link"):
                 wa_status = "pending_group_configuration"
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason, wamid, sent_at)
+                            VALUES (%s, %s, 'pending_group_configuration', 'No active real group link configured yet', NULL, NOW())
+                            ON CONFLICT (ia_number, group_key) DO UPDATE
+                                SET status = EXCLUDED.status,
+                                    reason = EXCLUDED.reason,
+                                    sent_at = NOW()
+                                WHERE whatsapp_group_invite_log.status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                            """,
+                            (student_row["ia_number"], group_key),
+                        )
             else:
                 wa_resp = await wa.send_template_message(
                     to_phone=student_row["parent_phone"],
                     template_name="class_group_invitation",
                     body_params=[
                         student_row["parent_name"],
-                        f"Class {class_grade} - {board}",
+                        f"Class {class_grade} - {canonical_board}",
                         student_row["student_name"],
                         student_row["ia_number"],
                         grp_row["group_invite_link"],
@@ -1235,17 +1253,27 @@ async def _complete_post_receipt_onboarding_with_pdf(
                     idempotency_key=f"wa-grp:{student_row['ia_number']}:{group_key}",
                 )
                 wa_status = str(wa_resp.get("status") or "skipped")
-                if wa_status in ("sent", "mock_sent", "api_accepted"):
-                    with get_db_conn() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                """
-                                INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, wamid)
-                                VALUES (%s, %s, %s, %s)
-                                ON CONFLICT (ia_number, group_key) DO NOTHING
-                                """,
-                                (student_row["ia_number"], group_key, wa_status, wa_resp.get("message_id")),
-                            )
+                with get_db_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason, wamid, sent_at)
+                            VALUES (%s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (ia_number, group_key) DO UPDATE
+                                SET status = EXCLUDED.status,
+                                    reason = EXCLUDED.reason,
+                                    wamid = COALESCE(EXCLUDED.wamid, whatsapp_group_invite_log.wamid),
+                                    sent_at = NOW()
+                                WHERE whatsapp_group_invite_log.status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                            """,
+                            (
+                                student_row["ia_number"],
+                                group_key,
+                                wa_status,
+                                None if wa_status in ("sent", "mock_sent", "api_accepted") else wa_status,
+                                wa_resp.get("message_id"),
+                            ),
+                        )
     return contact_status, wa_pdf_status, wa_status
 
 
@@ -1498,7 +1526,7 @@ async def reconcile_and_retry_whatsapp_outbox(
                 with get_db_conn() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s",
+                            "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s AND status IN ('sent', 'mock_sent', 'api_accepted')",
                             (ia_num, group_key),
                         )
                         if cur.fetchone():
@@ -1506,7 +1534,7 @@ async def reconcile_and_retry_whatsapp_outbox(
                                 "UPDATE whatsapp_outbox SET status = 'duplicate_prevented', next_retry_at = NULL, updated_at = NOW() WHERE id = %s",
                                 (row["id"],),
                             )
-                            retried_results.append({"outbox_id": str(row["id"]), "ia_number": ia_num, "status": "duplicate_prevented"})
+                            retried_results.append({"outbox_id": str(row["id"]), "ia_number": ia_num, "template_name": tpl_name, "status": "duplicate_prevented"})
                             continue
 
         pdf_bytes = None
@@ -1576,9 +1604,14 @@ async def reconcile_and_retry_whatsapp_outbox(
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, wamid)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (ia_number, group_key) DO NOTHING
+                        INSERT INTO whatsapp_group_invite_log (ia_number, group_key, status, reason, wamid, sent_at)
+                        VALUES (%s, %s, %s, NULL, %s, NOW())
+                        ON CONFLICT (ia_number, group_key) DO UPDATE
+                            SET status = EXCLUDED.status,
+                                reason = NULL,
+                                wamid = COALESCE(EXCLUDED.wamid, whatsapp_group_invite_log.wamid),
+                                sent_at = NOW()
+                            WHERE whatsapp_group_invite_log.status NOT IN ('sent', 'mock_sent', 'api_accepted')
                         """,
                         (ia_num, group_key, res_status, wa_resp.get("message_id")),
                     )
@@ -1682,6 +1715,150 @@ async def dispatch_pending_whatsapp_after_consent(
         "whatsapp_pdf_status": wa_pdf_status,
         "whatsapp_invite_status": wa_invite_status,
     }
+
+
+async def process_pending_group_invitations(
+    *,
+    contacts_client: GoogleContactsClient | None = None,
+    whatsapp_client: WhatsAppClient | None = None,
+) -> dict[str, Any]:
+    """
+    Automatically process durable pending group invitations (e.g., after staff configure
+    a real group link or grant consent / enable sending), rechecking:
+    - Non-historical post-cutover student eligibility + confirmed payment
+    - Verified Google Contact synchronization
+    - Authoritative WhatsApp consent (respecting opt-out)
+    - Matching active group directory entry (board, class, subject, batch)
+    - One-time invite duplicate prevention
+    """
+    from services.group_directory_service import find_matching_group, resolve_batch_label, subject_candidates
+
+    settings = get_settings()
+    wa = whatsapp_client or WhatsAppClient()
+
+    if not (settings.whatsapp_send_enabled or settings.whatsapp_mode == "mock" or whatsapp_client is not None):
+        return {"processed": 0, "sent": 0, "results": [], "detail": "whatsapp_send_disabled"}
+
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (s.ia_number)
+                       inv.id AS invite_id, inv.group_key, inv.status AS current_status,
+                       s.*
+                FROM whatsapp_group_invite_log inv
+                JOIN students s ON s.ia_number = inv.ia_number
+                WHERE inv.status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                  AND s.demo_run_id IS NULL
+                  AND COALESCE(s.is_historical, FALSE) = FALSE
+                  AND COALESCE(s.paid_amount, 0) > 0
+                  AND s.documind_receipt_no IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = s.ia_number)
+                ORDER BY s.ia_number, inv.sent_at ASC
+                LIMIT 25
+                """
+            )
+            pending_rows = cur.fetchall()
+
+    results: list[dict[str, Any]] = []
+    sent_count = 0
+    for row in pending_rows:
+        ia_num = row["ia_number"]
+        if is_historical_student(ia_num):
+            continue
+
+        # Verify Google Contact synchronization first
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT sync_status FROM google_contacts_sync
+                    WHERE RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10)
+                        = RIGHT(REGEXP_REPLACE(%s, '[^0-9]', '', 'g'), 10)
+                      AND (sync_status ILIKE 'Saved%%' OR sync_status ILIKE 'Already Exists%%')
+                    LIMIT 1
+                    """,
+                    (row["parent_phone"],),
+                )
+                contact_verified = cur.fetchone() is not None
+        if not contact_verified:
+            results.append({"ia_number": ia_num, "status": "held_contact_pending"})
+            continue
+
+        effective_consent = _resolve_effective_whatsapp_consent(row["parent_phone"], row.get("whatsapp_consent"))
+        if not effective_consent:
+            results.append({"ia_number": ia_num, "status": "skipped_no_authoritative_consent"})
+            continue
+
+        board = str(row.get("board") or "CBSE").strip()
+        class_grade = str(row.get("class_grade") or "10").strip()
+        subjects = row.get("subjects") or []
+        resolved_batch = resolve_batch_label(batch=row.get("academic_year"), academic_year=row.get("academic_year"))
+        subj_code, _ = subject_candidates(subjects)
+        canonical_board = normalize_board_name(board) or board
+        canonical_group_key = f"{canonical_board}|{class_grade}|{subj_code}|{resolved_batch}".lower()
+
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM whatsapp_group_invite_log WHERE ia_number = %s AND group_key = %s AND status IN ('sent', 'mock_sent', 'api_accepted') LIMIT 1",
+                    (ia_num, canonical_group_key),
+                )
+                if cur.fetchone():
+                    results.append({"ia_number": ia_num, "status": "skipped_already_invited"})
+                    continue
+                grp_row = find_matching_group(
+                    cur,
+                    board=board,
+                    class_grade=class_grade,
+                    subjects=subjects,
+                    batch=resolved_batch,
+                )
+
+        if not grp_row or not grp_row.get("group_invite_link"):
+            results.append({"ia_number": ia_num, "status": "pending_group_configuration"})
+            continue
+
+        wa_resp = await wa.send_template_message(
+            to_phone=row["parent_phone"],
+            template_name="class_group_invitation",
+            body_params=[
+                row["parent_name"],
+                f"Class {class_grade} - {canonical_board}",
+                row["student_name"],
+                ia_num,
+                grp_row["group_invite_link"],
+            ],
+            consent_granted=effective_consent,
+            ia_number=ia_num,
+            idempotency_key=f"wa-grp:{ia_num}:{canonical_group_key}",
+        )
+        wa_status = str(wa_resp.get("status") or "skipped")
+        with get_db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE whatsapp_group_invite_log
+                    SET group_key = %s,
+                        status = %s,
+                        reason = %s,
+                        wamid = COALESCE(%s, wamid),
+                        sent_at = NOW()
+                    WHERE id = %s AND status NOT IN ('sent', 'mock_sent', 'api_accepted')
+                    """,
+                    (
+                        canonical_group_key,
+                        wa_status,
+                        None if wa_status in ("sent", "mock_sent", "api_accepted") else wa_status,
+                        wa_resp.get("message_id"),
+                        row["invite_id"],
+                    ),
+                )
+        if wa_status in ("sent", "mock_sent", "api_accepted"):
+            sent_count += 1
+        results.append({"ia_number": ia_num, "group_key": canonical_group_key, "status": wa_status})
+
+    return {"processed": len(results), "sent": sent_count, "results": results}
 
 
 async def payment_first_sync_loop() -> None:

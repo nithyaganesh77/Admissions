@@ -147,6 +147,8 @@ def find_matching_group(
         WHERE LOWER(board) = ANY(%s)
           AND LOWER(class_grade) = LOWER(%s)
           AND is_active = TRUE
+          AND COALESCE(group_invite_link, '') ~* '^https://chat\\.whatsapp\\.com/[A-Za-z0-9_-]{6,}'
+          AND NOT (COALESCE(group_invite_link, '') ~* '^https://chat\\.whatsapp\\.com/Invite[0-9]*$')
           AND (LOWER(COALESCE(subject, 'All')) = ANY(%s) OR LOWER(COALESCE(subject, 'All')) = 'all')
           AND (%s = '' OR LOWER(COALESCE(batch, '')) = LOWER(%s))
         ORDER BY

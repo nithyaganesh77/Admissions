@@ -271,6 +271,25 @@ class GoogleContactsClient:
                         headers=headers,
                     )
                     resource_name = create_r.json().get("resourceName", resource_name)
+                    if not resource_name:
+                        raise RuntimeError("Google People API did not return a resourceName for created contact.")
+                    # API read-back verification: confirm contact actually exists with expected name & phone
+                    verify_r = await self._request_with_retry(
+                        client,
+                        "GET",
+                        f"https://people.googleapis.com/v1/{resource_name}",
+                        params={"personFields": "names,phoneNumbers"},
+                        headers=headers,
+                    )
+                    vdata = verify_r.json()
+                    v_names = [n.get("displayName") or n.get("givenName") or "" for n in (vdata.get("names") or [])]
+                    v_phones = [re.sub(r"\D", "", str(p.get("value") or "")) for p in (vdata.get("phoneNumbers") or [])]
+                    name_ok = any(clean_name in n for n in v_names)
+                    phone_ok = any(p.endswith(norm_phone[-10:]) for p in v_phones)
+                    if not (name_ok and phone_ok):
+                        raise RuntimeError(
+                            f"Google Contact read-back verification failed for {resource_name}."
+                        )
                     status = "Saved to Google Contacts"
         else:
             status = "Saved (Mock)"

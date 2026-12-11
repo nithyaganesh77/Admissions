@@ -906,7 +906,14 @@ async def create_or_update_group(body: GroupDirectoryIn):
                 ),
             )
             row = cur.fetchone()
-            return {"group": {**row, "id": str(row["id"])}}
+    pending_res = None
+    if row and body.is_active:
+        try:
+            from services.payment_first_sync_service import process_pending_group_invitations
+            pending_res = await process_pending_group_invitations()
+        except Exception:
+            pending_res = None
+    return {"group": {**row, "id": str(row["id"])}, "pending_invitations": pending_res}
 
 
 @ui_router.put("/groups/{group_id}", dependencies=[Depends(require_role("admin"))])
@@ -952,7 +959,14 @@ async def update_group(group_id: str, body: GroupDirectoryIn):
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Group not found")
-            return {"group": {**row, "id": str(row["id"])}}
+    pending_res = None
+    if body.is_active:
+        try:
+            from services.payment_first_sync_service import process_pending_group_invitations
+            pending_res = await process_pending_group_invitations()
+        except Exception:
+            pending_res = None
+    return {"group": {**row, "id": str(row["id"])}, "pending_invitations": pending_res}
 
 
 @ui_router.delete("/groups/{group_id}", dependencies=[Depends(require_role("admin"))])
