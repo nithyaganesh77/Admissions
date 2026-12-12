@@ -28,7 +28,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   const [board, setBoard] = useState('All');
   const [classGrade, setClassGrade] = useState('All');
   const [paymentStatus, setPaymentStatus] = useState('All');
-  const [consentStatus, setConsentStatus] = useState('All');
   const [archivedView, setArchivedView] = useState<'active' | 'archived'>('active');
   const [archivedCount, setArchivedCount] = useState(0);
   const [academicYear, setAcademicYear] = useState('All');
@@ -59,7 +58,6 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
       if (board !== 'All') params.set('board', board);
       if (classGrade !== 'All') params.set('class_grade', classGrade);
       if (paymentStatus !== 'All') params.set('payment_status', paymentStatus);
-      if (consentStatus !== 'All') params.set('consent_status', consentStatus);
       if (academicYear !== 'All') params.set('academic_year', academicYear);
 
       const res = await apiFetch(`/students?${params.toString()}`, user.token);
@@ -81,7 +79,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
   useEffect(() => {
     load(1, false);
     setPage(1);
-  }, [board, classGrade, paymentStatus, consentStatus, academicYear, archivedView]);
+  }, [board, classGrade, paymentStatus, academicYear, archivedView]);
 
   useAutoRefresh(() => load(page, true), 15000, Boolean(user?.token));
 
@@ -171,10 +169,31 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
         </div>
       </div>
 
-      {/* Search & Filters */}
+      {/* Quick Payment Status Chips + Search & Filters */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { id: 'All', label: 'All Enrolled' },
+          { id: 'Paid', label: 'Fully Paid' },
+          { id: 'Partial', label: 'Partially Paid' },
+        ].map((chip) => (
+          <button
+            key={chip.id}
+            type="button"
+            onClick={() => setPaymentStatus(chip.id)}
+            className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all ${
+              paymentStatus === chip.id
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300 hover:text-indigo-700'
+            }`}
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
+
       <form
         onSubmit={handleSearch}
-        className="bg-white rounded-xl border border-slate-200 p-3 sm:p-4 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3"
+        className="bg-white rounded-2xl border border-slate-200 p-3 sm:p-4 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3"
       >
         <div className="lg:col-span-2 relative">
           <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
@@ -183,14 +202,14 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder="Search name, roll no, parent..."
-            className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
         </div>
 
         <select
           value={board}
           onChange={(e) => setBoard(e.target.value)}
-          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
+          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-xl bg-white"
         >
           <option value="All">All Boards</option>
           {filterOpts.boards.map((b) => (
@@ -201,7 +220,7 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
         <select
           value={classGrade}
           onChange={(e) => setClassGrade(e.target.value)}
-          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
+          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-xl bg-white"
         >
           <option value="All">All Classes</option>
           {filterOpts.classes.map((c) => (
@@ -210,46 +229,22 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
         </select>
 
         <select
-          value={paymentStatus}
-          onChange={(e) => setPaymentStatus(e.target.value)}
-          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
+          value={academicYear}
+          onChange={(e) => setAcademicYear(e.target.value)}
+          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-xl bg-white"
         >
-          <option value="All">All Payment Status</option>
-          <option value="Paid">Fully Paid</option>
-          <option value="Partial">Partially Paid</option>
-          <option value="Unpaid">Unpaid</option>
+          <option value="All">All Years</option>
+          {filterOpts.academic_years.map((y) => (
+            <option key={y} value={y}>{y}</option>
+          ))}
         </select>
 
-        <select
-          value={consentStatus}
-          onChange={(e) => setConsentStatus(e.target.value)}
-          aria-label="Filter by WhatsApp permission"
-          className="px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
+        <button
+          type="submit"
+          className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 transition-colors"
         >
-          <option value="All">All WhatsApp Status</option>
-          <option value="granted">Policy Authorized</option>
-          <option value="pending">Held (Policy / Phone)</option>
-          <option value="opted_out">Declined / Opted Out</option>
-        </select>
-
-        <div className="flex gap-2">
-          <select
-            value={academicYear}
-            onChange={(e) => setAcademicYear(e.target.value)}
-            className="flex-1 px-3 py-2 text-xs sm:text-sm border border-slate-300 rounded-lg bg-white"
-          >
-            <option value="All">All Years</option>
-            {filterOpts.academic_years.map((y) => (
-              <option key={y} value={y}>{y}</option>
-            ))}
-          </select>
-          <button
-            type="submit"
-            className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
-          >
-            Search
-          </button>
-        </div>
+          Search
+        </button>
       </form>
 
       {bulkMsg && (
@@ -328,6 +323,14 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <div className="font-semibold text-emerald-700">{formatINR(s.paid_amount)}</div>
                       <div className="text-xs text-slate-500">of {formatINR(s.agreed_fee)}</div>
+                      <div className="mt-1 ml-auto w-20 h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                        <div
+                          style={{
+                            width: `${s.agreed_fee > 0 ? Math.min(100, Math.round((s.paid_amount / s.agreed_fee) * 100)) : 0}%`,
+                          }}
+                          className="h-full rounded-full bg-emerald-500"
+                        />
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <span
@@ -369,15 +372,11 @@ export default function Students({ user, onSelectStudent }: StudentsProps) {
                         </span>
                         {s.whatsapp_opt_out ? (
                           <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-medium">
-                            WhatsApp: Opted Out
-                          </span>
-                        ) : s.whatsapp_consent ? (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
-                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Authorized'}
+                            WhatsApp: Opted Out (STOP)
                           </span>
                         ) : (
-                          <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-medium">
-                            Held: Check Policy / Phone
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-medium">
+                            PDF: {s.whatsapp_pdf_status || s.whatsapp_invite_status || 'Queued'}
                           </span>
                         )}
                         {s.whatsapp_group_invite_status === 'pending_group_configuration' ? (

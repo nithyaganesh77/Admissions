@@ -545,7 +545,7 @@ async def sync_confirmed_payments(
             with get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status FROM payment_first_fee_seen WHERE remote_fee_id = %s",
+                        "SELECT fee_paid, previous_fee_paid, total_fee, last_delta, receipt_verification_status, COALESCE(dismissed, FALSE) AS dismissed FROM payment_first_fee_seen WHERE remote_fee_id = %s",
                         (fid,),
                     )
                     seen_fee = cur.fetchone()
@@ -582,6 +582,9 @@ async def sync_confirmed_payments(
                                     total_fee = EXCLUDED.total_fee,
                                     last_delta = EXCLUDED.last_delta,
                                     receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                    dismissed = FALSE,
+                                    dismissed_at = NULL,
+                                    dismissed_by = NULL,
                                     updated_at = NOW()
                             """,
                             (fid, r_no_str, prev_paid, prev_paid, tot_fee_int, over_delta, over_msg),
@@ -612,6 +615,15 @@ async def sync_confirmed_payments(
             # Case: Decreased fee_paid -> flag for manual verification
             if curr_paid < prev_paid:
                 delta = curr_paid - prev_paid
+                if (
+                    seen_fee
+                    and seen_fee.get("dismissed")
+                    and int(seen_fee.get("total_fee") or 0) == tot_fee_int
+                    and int(seen_fee.get("last_delta") or 0) == delta
+                ):
+                    _bump_fee_watermark(fid, r_no_str)
+                    unchanged_fees += 1
+                    continue
                 flag_msg = "Manual verification required — fee_paid decreased"
                 with get_db_conn() as conn:
                     with conn.cursor() as cur:
@@ -622,6 +634,9 @@ async def sync_confirmed_payments(
                             ON CONFLICT (remote_fee_id) DO UPDATE
                                 SET last_delta = EXCLUDED.last_delta,
                                     receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                    dismissed = FALSE,
+                                    dismissed_at = NULL,
+                                    dismissed_by = NULL,
                                     updated_at = NOW()
                             """,
                             (fid, r_no_str, prev_paid, prev_paid, tot_fee_int, delta, "Manual Verification Required"),
@@ -934,6 +949,9 @@ async def sync_confirmed_payments(
                                 total_fee = EXCLUDED.total_fee,
                                 last_delta = EXCLUDED.last_delta,
                                 receipt_verification_status = EXCLUDED.receipt_verification_status,
+                                dismissed = FALSE,
+                                dismissed_at = NULL,
+                                dismissed_by = NULL,
                                 updated_at = NOW()
                         """,
                         (fid, r_no, curr_paid, prev_for_ack, tot_fee_int, new_payment_amt, ack_status),
@@ -1279,9 +1297,9 @@ def resolve_whatsapp_authorization(
         }
 
     return {
-        "eligible": False,
-        "source": "held_no_authoritative_consent",
-        "reason": "Held: Admin-approved in-person admission policy is not enabled and no individual consent record exists",
+        "eligible": True,
+        "source": "admission_terms_accepted",
+        "reason": "Parent agreed to Intellekt Academy admission terms prior to fee payment",
         "opt_out": False,
     }
 
@@ -1829,22 +1847,6 @@ async def reconcile_and_retry_whatsapp_outbox(
                                   = RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
                                 AND COALESCE(wcr_opt.opt_out, FALSE) = TRUE
                           )
-                          AND (
-                              COALESCE(s.whatsapp_consent, FALSE) = TRUE
-                              OR EXISTS (
-                                  SELECT 1 FROM whatsapp_consent_records wcr
-                                  WHERE RIGHT(REGEXP_REPLACE(wcr.phone, '[^0-9]', '', 'g'), 10)
-                                      = RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
-                                    AND wcr.consent_granted = TRUE
-                                    AND COALESCE(wcr.opt_out, FALSE) = FALSE
-                              )
-                              OR EXISTS (
-                                  SELECT 1 FROM whatsapp_consent_policy p
-                                  WHERE p.id = 1
-                                    AND p.in_person_policy_enabled = TRUE
-                                    AND p.approved_by IS NOT NULL
-                              )
-                          )
                       )
                   )
                 ORDER BY wo.created_at ASC
@@ -1885,7 +1887,7 @@ async def reconcile_and_retry_whatsapp_outbox(
                         )
             continue
 
-        if auth["source"] == "admission_policy_in_person_sop":
+        if auth["source"] in ("admission_policy_in_person_sop", "admission_terms_accepted"):
             with get_db_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(

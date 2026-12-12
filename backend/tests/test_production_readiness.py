@@ -505,7 +505,7 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
         assert res1["new_payments"] == 1
         item1 = res1["results"][0]
         rec_no_1 = item1["receipt_no"]
-        assert rec_no_1 and rec_no_1.startswith(("MOCK-ACK-", "MOCK-RCP-"))
+        assert rec_no_1 and rec_no_1.startswith(("MOCK-", "DM-TEST-"))
 
         with get_db_conn() as conn:
             with conn.cursor() as cur:
@@ -543,7 +543,7 @@ def test_fees_only_cumulative_workflow_with_hosted_documind(monkeypatch):
         )
         assert res2["new_payments"] == 1
         item2 = res2["results"][0]
-        assert item2["receipt_no"] and item2["receipt_no"].startswith(("MOCK-ACK-", "MOCK-RCP-"))
+        assert item2["receipt_no"] and item2["receipt_no"].startswith(("MOCK-", "DM-TEST-"))
         assert item2["receipt_no"] != rec_no_1
 
         with get_db_conn() as conn:

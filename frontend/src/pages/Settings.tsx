@@ -1,5 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Pencil, Plus, RefreshCw, RotateCcw, Settings as SettingsIcon, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Settings as SettingsIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { apiFetch, formatIST } from '../api';
 import { AuthUser } from '../types';
 
@@ -15,6 +27,8 @@ export default function Settings({ user }: SettingsProps) {
   const [approvalStatus, setApprovalStatus] = useState<any>(null);
   const [testMode, setTestMode] = useState(true);
   const [groups, setGroups] = useState<any[]>([]);
+  const [groupFilter, setGroupFilter] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,29 +41,15 @@ export default function Settings({ user }: SettingsProps) {
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [savingGroup, setSavingGroup] = useState(false);
 
-  const [consentPolicy, setConsentPolicy] = useState<any>(null);
-  const [inPersonPolicyEnabled, setInPersonPolicyEnabled] = useState(false);
-  const [policyNote, setPolicyNote] = useState('In-person parent WhatsApp permission collected prior to first payment entry');
-  const [savingPolicy, setSavingPolicy] = useState(false);
-  const [policyMsg, setPolicyMsg] = useState<string | null>(null);
-
-  const [exceptions, setExceptions] = useState<any[]>([]);
-  const [exceptionPhone, setExceptionPhone] = useState('');
-  const [exceptionReason, setExceptionReason] = useState('Parent declined WhatsApp permission prior to first payment entry');
-  const [savingException, setSavingException] = useState(false);
-  const [exceptionMsg, setExceptionMsg] = useState<string | null>(null);
-
   const WHATSAPP_INVITE_RE = /^https:\/\/chat\.whatsapp\.com\/[A-Za-z0-9_-]{6,}(?:\?.*)?$/;
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      const [intRes, grpRes, polRes, excRes] = await Promise.all([
+      const [intRes, grpRes] = await Promise.all([
         apiFetch('/integrations/status', user.token),
         apiFetch('/groups', user.token),
-        apiFetch('/whatsapp/consent-policy', user.token).catch(() => ({ policy: null })),
-        apiFetch('/whatsapp/consent-exceptions', user.token).catch(() => ({ items: [] })),
       ]);
       setIntegrations(intRes.integrations || []);
       setFailedLogs(intRes.failed_logs || []);
@@ -58,13 +58,6 @@ export default function Settings({ user }: SettingsProps) {
       setApprovalStatus(intRes.approval_status || null);
       setTestMode(Boolean(intRes.test_mode));
       setGroups(grpRes.groups || []);
-      const pol = polRes?.policy || null;
-      setConsentPolicy(pol);
-      if (pol) {
-        setInPersonPolicyEnabled(Boolean(pol.in_person_policy_enabled));
-        if (pol.policy_note) setPolicyNote(pol.policy_note);
-      }
-      setExceptions(excRes?.items || []);
     } catch (err: any) {
       setError(err?.message || 'Failed to load settings.');
     } finally {
@@ -142,11 +135,22 @@ export default function Settings({ user }: SettingsProps) {
   };
 
   const handleDeleteGroup = async (groupId: string) => {
+    if (!window.confirm('Delete this WhatsApp group configuration?')) return;
     try {
       await apiFetch(`/groups/${encodeURIComponent(groupId)}`, user.token, { method: 'DELETE' });
       await load();
     } catch (err: any) {
       setError(err?.message || 'Failed to delete group.');
+    }
+  };
+
+  const handleCopyInvite = async (id: string, link: string) => {
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      // Clipboard fallback ignored silently
     }
   };
 
@@ -168,79 +172,19 @@ export default function Settings({ user }: SettingsProps) {
     }
   };
 
-  const handleSavePolicy = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingPolicy(true);
-    setPolicyMsg(null);
-    setError(null);
-    try {
-      await apiFetch('/whatsapp/consent-policy', user.token, {
-        method: 'PUT',
-        body: JSON.stringify({
-          in_person_policy_enabled: inPersonPolicyEnabled,
-          policy_note: policyNote.trim() || 'In-person parent WhatsApp permission collected prior to first payment entry',
-          dispatch_held_messages: true,
-        }),
-      });
-      setPolicyMsg(
-        inPersonPolicyEnabled
-          ? 'Admin-approved in-person admission consent policy saved and active.'
-          : 'In-person admission policy paused. New messages require explicit consent records.'
-      );
-      await load();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to update consent policy.');
-    } finally {
-      setSavingPolicy(false);
-    }
-  };
-
-  const handleAddException = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!exceptionPhone.trim()) {
-      setError('Parent phone number is required to record a declined permission exception.');
-      return;
-    }
-    setSavingException(true);
-    setExceptionMsg(null);
-    setError(null);
-    try {
-      const res = await apiFetch('/whatsapp/consent-exceptions', user.token, {
-        method: 'POST',
-        body: JSON.stringify({
-          phone: exceptionPhone.trim(),
-          consent_source: 'pre_payment_parent_declined',
-          reason: exceptionReason.trim() || 'Parent declined WhatsApp permission prior to first payment entry',
-        }),
-      });
-      setExceptionPhone('');
-      setExceptionMsg(`Recorded declined/opt-out exception for ${res.masked_phone}. Outbound WhatsApp will be blocked for this number.`);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to record declined permission exception.');
-    } finally {
-      setSavingException(false);
-    }
-  };
-
-  const handleRemoveException = async (phoneHash: string, maskedPhone: string) => {
-    if (!window.confirm(`Remove opt-out exception for ${maskedPhone}?`)) return;
-    setError(null);
-    try {
-      await apiFetch(`/whatsapp/consent-exceptions?phone_hash=${encodeURIComponent(phoneHash)}`, user.token, {
-        method: 'DELETE',
-      });
-      await load();
-    } catch (err: any) {
-      setError(err?.message || 'Failed to remove exception.');
-    }
-  };
+  const filteredGroups = groups.filter((g) => {
+    const q = groupFilter.trim().toLowerCase();
+    if (!q) return true;
+    return [g.board, g.class_grade, g.subject, g.batch, g.group_name]
+      .filter(Boolean)
+      .some((v) => String(v).toLowerCase().includes(q));
+  });
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <div>
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+          <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2 tracking-tight">
             <SettingsIcon className="h-5 w-5 text-indigo-600" />
             Admin Settings & Integrations
             <span
@@ -254,13 +198,13 @@ export default function Settings({ user }: SettingsProps) {
             </span>
           </h2>
           <p className="text-xs text-slate-500">
-            Read-only synchronization status, WhatsApp batch group directory, and failure recovery. Credentials are hidden.
+            Live integration telemetry, WhatsApp batch group links, and failure recovery. Credentials remain masked.
           </p>
         </div>
         <button
           onClick={load}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 self-start sm:self-auto"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 text-xs font-semibold text-slate-700 self-start sm:self-auto transition-all"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -273,8 +217,8 @@ export default function Settings({ user }: SettingsProps) {
 
       {/* Historical Protection & Approval Status */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-1.5">
-          <div className="text-sm font-semibold text-slate-900">Production Activation Baseline & Historical Protection</div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-1.5">
+          <div className="text-sm font-bold text-slate-900">Production Activation Baseline & Historical Protection</div>
           <div className="text-xs text-emerald-700 font-semibold">
             {historicalProt?.baseline_captured
               ? `Active — ${historicalProt.baseline_count} historical students protected`
@@ -284,16 +228,16 @@ export default function Settings({ user }: SettingsProps) {
             Activation Timestamp: {historicalProt?.production_activation_at ? formatIST(historicalProt.production_activation_at) : 'Pending production activation'}
           </div>
         </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-1.5">
-          <div className="text-sm font-semibold text-slate-900">Academy Approval & Safety Status</div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2">
+          <div className="text-sm font-bold text-slate-900">Academy Approval & Safety Status</div>
           <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
-            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.documind_production_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+            <span className={`px-2.5 py-0.5 rounded-full ${approvalStatus?.documind_production_approved ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
               DocuMind Live: {approvalStatus?.documind_production_approved ? 'Approved' : 'Mock/Pending'}
             </span>
-            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.google_contacts_real_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+            <span className={`px-2.5 py-0.5 rounded-full ${approvalStatus?.google_contacts_real_approved ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
               Real Contacts: {approvalStatus?.google_contacts_real_approved ? 'Enabled' : 'Test-Only'}
             </span>
-            <span className={`px-2 py-0.5 rounded-full ${approvalStatus?.whatsapp_sending_approved ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
+            <span className={`px-2.5 py-0.5 rounded-full ${approvalStatus?.whatsapp_sending_approved ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
               WhatsApp Send: {approvalStatus?.whatsapp_sending_approved ? 'Enabled' : 'Disabled'}
             </span>
           </div>
@@ -303,39 +247,33 @@ export default function Settings({ user }: SettingsProps) {
       {/* Integration Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {integrations.map((item) => (
-          <div key={item.key} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-2">
+          <div key={item.key} className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm hover:border-indigo-200 transition-colors space-y-2">
             <div className="flex items-center justify-between">
-              <div className="font-semibold text-sm text-slate-900">{item.name}</div>
+              <div className="font-bold text-sm text-slate-900">{item.name}</div>
               <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
             </div>
-            <div className="text-xs font-medium text-indigo-700">{item.status}</div>
+            <div className="text-xs font-semibold text-indigo-700">{item.status}</div>
             <div className="text-[11px] text-slate-500">Mode: {item.mode}</div>
             {item.allowlist && (
               <div className="text-[11px] text-slate-600 font-mono">Allowlist: {item.allowlist}</div>
             )}
-            {item.last_poll_at && (
-              <div className="text-[11px] text-slate-500">Last sync: {formatIST(item.last_poll_at)}</div>
-            )}
-            {item.next_sync_at && (
-              <div className="text-[11px] text-slate-500">Next sync: {formatIST(item.next_sync_at)}</div>
-            )}
-            {(typeof item.pending_jobs === 'number' || typeof item.failed_jobs === 'number') && (
-              <div className="text-[11px] text-slate-600 font-medium">
+            {typeof item.pending_jobs === 'number' && (
+              <div className="text-[11px] text-slate-600">
                 Pending jobs: {item.pending_jobs ?? 0} · Failed/Reconcile: {item.failed_jobs ?? 0}
               </div>
             )}
             {item.missing && (
-              <div className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1">{item.missing}</div>
+              <div className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2 py-1">{item.missing}</div>
             )}
           </div>
         ))}
       </div>
 
       {/* Pending Automation Failures & Job Retries */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="px-4 py-3.5 border-b border-slate-100 flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 text-amber-600" />
-          <h3 className="text-sm font-semibold text-slate-900">
+          <h3 className="text-sm font-bold text-slate-900">
             Pending Automation Failures & Queue Retries ({failedJobs.length + failedLogs.length})
           </h3>
         </div>
@@ -346,7 +284,7 @@ export default function Settings({ user }: SettingsProps) {
             {failedJobs.map((job) => (
               <div
                 key={`job-${job.id}`}
-                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs hover:bg-slate-50"
               >
                 <div>
                   <span className="font-semibold text-slate-900">Job: {job.job_type}</span>
@@ -371,7 +309,7 @@ export default function Settings({ user }: SettingsProps) {
             {failedLogs.map((log) => (
               <div
                 key={log.id}
-                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                className="px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs hover:bg-slate-50"
               >
                 <div>
                   <span className="font-semibold text-slate-900">{log.workflow_name}</span>
@@ -394,167 +332,23 @@ export default function Settings({ user }: SettingsProps) {
         )}
       </div>
 
-      {/* In-Person Admission Consent Policy & Pre-Payment Exceptions */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      {/* WhatsApp Batch Group Directory */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="px-4 py-3.5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              In-Person Admission WhatsApp Consent Policy & Exceptions
-            </h3>
+            <h3 className="text-sm font-bold text-slate-900">WhatsApp Batch Group Directory ({groups.length})</h3>
             <p className="text-xs text-slate-500">
-              Administrator-approved admission SOP establishes WhatsApp permission when staff collect permission in person prior to recording payment. No per-student dashboard confirmation is needed.
+              Configure group invite links mapped by Board, Class, Subject, Batch, and Group Name.
             </p>
           </div>
-          <span
-            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 self-start sm:self-auto ${
-              consentPolicy?.in_person_policy_enabled && consentPolicy?.approved_by
-                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                : 'bg-amber-50 text-amber-800 border border-amber-200'
-            }`}
-          >
-            {consentPolicy?.in_person_policy_enabled && consentPolicy?.approved_by
-              ? `Approved (${consentPolicy.policy_mode})`
-              : 'Explicit Record Only (Held)'}
-          </span>
-        </div>
-
-        <div className="p-4 space-y-4">
-          {consentPolicy?.approved_by && (
-            <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-              Approved by <span className="font-semibold text-slate-800">{consentPolicy.approved_by}</span>
-              {consentPolicy.approved_at ? ` at ${formatIST(consentPolicy.approved_at)}` : ''} ·{' '}
-              {consentPolicy.policy_note}
-            </div>
-          )}
-
-          {user.role === 'admin' && (
-            <form onSubmit={handleSavePolicy} className="space-y-3 border border-slate-200 rounded-lg p-3 bg-slate-50/50">
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={inPersonPolicyEnabled}
-                  onChange={(e) => setInPersonPolicyEnabled(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600"
-                />
-                Approve documented in-person admission procedure as authoritative WhatsApp permission
-              </label>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  required={inPersonPolicyEnabled}
-                  value={policyNote}
-                  onChange={(e) => setPolicyNote(e.target.value)}
-                  placeholder="Policy basis / SOP description"
-                  aria-label="Policy basis description"
-                  className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                />
-                <button
-                  type="submit"
-                  disabled={savingPolicy}
-                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0"
-                >
-                  {savingPolicy ? 'Saving...' : 'Save Consent Policy'}
-                </button>
-              </div>
-              {policyMsg && <div className="text-xs text-emerald-700 font-medium">{policyMsg}</div>}
-            </form>
-          )}
-
-          <div className="pt-2 border-t border-slate-100 space-y-3">
-            <div>
-              <h4 className="text-xs font-semibold text-slate-900">
-                Pre-Payment Parent Declines & WhatsApp Opt-Outs ({exceptions.length})
-              </h4>
-              <p className="text-[11px] text-slate-500">
-                If a parent declines WhatsApp messages before first payment is entered, record their mobile number here so PDFs and group invites are held even when policy is active.
-              </p>
-            </div>
-            {(user.role === 'admin' || user.role === 'counselor') && (
-              <form onSubmit={handleAddException} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                <input
-                  type="text"
-                  required
-                  value={exceptionPhone}
-                  onChange={(e) => setExceptionPhone(e.target.value)}
-                  placeholder="Parent phone (10 digits or +91...)"
-                  aria-label="Declined parent phone"
-                  className="sm:col-span-4 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                />
-                <input
-                  type="text"
-                  value={exceptionReason}
-                  onChange={(e) => setExceptionReason(e.target.value)}
-                  placeholder="Exception note (optional)"
-                  aria-label="Declined exception note"
-                  className="sm:col-span-6 px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
-                />
-                <button
-                  type="submit"
-                  disabled={savingException}
-                  className="sm:col-span-2 px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
-                >
-                  {savingException ? 'Saving...' : 'Record Decline'}
-                </button>
-              </form>
-            )}
-            {exceptionMsg && <div className="text-xs text-rose-700 font-medium">{exceptionMsg}</div>}
-            {exceptions.length > 0 && (
-              <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase text-slate-500">
-                      <th className="px-3 py-2">Masked Phone</th>
-                      <th className="px-3 py-2">Source</th>
-                      <th className="px-3 py-2">Matched Students</th>
-                      <th className="px-3 py-2">Recorded At</th>
-                      {user.role === 'admin' && <th className="px-3 py-2 text-right">Action</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {exceptions.map((ex) => (
-                      <tr key={ex.phone_hash}>
-                        <td className="px-3 py-2 font-mono">{ex.masked_phone}</td>
-                        <td className="px-3 py-2">
-                          <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 font-semibold text-[11px]">
-                            {ex.consent_source}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-slate-600">
-                          {(ex.matched_students || []).length > 0 ? ex.matched_students.join(', ') : 'Pre-payment / pending'}
-                        </td>
-                        <td className="px-3 py-2 text-slate-500">{formatIST(ex.updated_at || ex.consent_timestamp)}</td>
-                        {user.role === 'admin' && (
-                          <td className="px-3 py-2 text-right">
-                            {ex.is_whatsapp_stop ? (
-                              <span className="text-[11px] text-slate-400">WhatsApp STOP</span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveException(ex.phone_hash, ex.masked_phone)}
-                                className="text-xs text-indigo-600 hover:text-indigo-800 font-semibold"
-                              >
-                                Clear
-                              </button>
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* WhatsApp Batch Group Directory */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-slate-100">
-          <h3 className="text-sm font-semibold text-slate-900">WhatsApp Batch Group Directory</h3>
-          <p className="text-xs text-slate-500">
-            Configure group invite links mapped by Board, Class, Subject, Batch, and Group Name.
-          </p>
+          <input
+            type="text"
+            value={groupFilter}
+            onChange={(e) => setGroupFilter(e.target.value)}
+            placeholder="Filter groups..."
+            aria-label="Filter WhatsApp groups"
+            className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white sm:w-52"
+          />
         </div>
 
         <form onSubmit={handleSaveGroup} className="p-4 border-b border-slate-100 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3">
@@ -660,33 +454,41 @@ export default function Settings({ user }: SettingsProps) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {groups.length === 0 ? (
+              {filteredGroups.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-6 text-center text-xs text-slate-500">
-                    No WhatsApp batch groups configured.
+                    No WhatsApp batch groups matched.
                   </td>
                 </tr>
               ) : (
-                groups.map((g) => (
-                  <tr key={g.id}>
+                filteredGroups.map((g) => (
+                  <tr key={g.id} className="hover:bg-slate-50/70 transition-colors">
                     <td className="px-4 py-2.5 font-medium">{g.board}</td>
                     <td className="px-4 py-2.5">Class {g.class_grade}</td>
                     <td className="px-4 py-2.5">{g.subject || 'All'}</td>
                     <td className="px-4 py-2.5">{g.batch || '26-27'}</td>
-                    <td className="px-4 py-2.5">{g.group_name || `${g.board} Class ${g.class_grade}`}</td>
+                    <td className="px-4 py-2.5 font-medium text-slate-800">{g.group_name || `${g.board} Class ${g.class_grade}`}</td>
                     <td className="px-4 py-2.5">
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                          g.is_active !== false ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+                          g.is_active !== false ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500'
                         }`}
                       >
                         {g.is_active !== false ? 'Active' : 'Inactive'}
                       </span>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate min-w-[260px] max-w-[420px]">
+                    <td className="px-4 py-2.5 font-mono text-xs text-indigo-600 truncate min-w-[240px] max-w-[380px]">
                       {g.group_invite_link}
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyInvite(String(g.id), g.group_invite_link)}
+                        className="p-1.5 rounded text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 mr-1"
+                        title="Copy invite link"
+                      >
+                        {copiedId === String(g.id) ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleEditGroup(g)}

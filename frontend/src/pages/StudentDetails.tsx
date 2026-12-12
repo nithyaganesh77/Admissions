@@ -24,9 +24,6 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [optOutReason, setOptOutReason] = useState('Parent declined or withdrew WhatsApp permission');
-  const [savingOptOut, setSavingOptOut] = useState(false);
-  const [consentMsg, setConsentMsg] = useState<string | null>(null);
   const [archiveModal, setArchiveModal] = useState<'remove' | 'restore' | null>(null);
   const [archiveReason, setArchiveReason] = useState('Removed by administrator');
   const [archiveBusy, setArchiveBusy] = useState(false);
@@ -52,27 +49,6 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
   }, [iaNumber, user.token]);
 
   useAutoRefresh(() => loadStudent(true), 15000, Boolean(user?.token && iaNumber));
-
-  const handleMarkOptOut = async () => {
-    setSavingOptOut(true);
-    setConsentMsg(null);
-    try {
-      await apiFetch(`/students/${encodeURIComponent(iaNumber)}/whatsapp-consent`, user.token, {
-        method: 'POST',
-        body: JSON.stringify({
-          consent_granted: false,
-          consent_date: new Date().toISOString().slice(0, 10),
-          consent_source: (optOutReason || 'admin_permission_withdrawn').trim(),
-        }),
-      });
-      setConsentMsg('WhatsApp opt-out / declined permission recorded. Outbound messages stopped.');
-      await loadStudent(false);
-    } catch (err: any) {
-      setConsentMsg(err?.message || 'Failed to record WhatsApp opt-out.');
-    } finally {
-      setSavingOptOut(false);
-    }
-  };
 
   const handleArchiveAction = async () => {
     if (!archiveModal) return;
@@ -287,23 +263,41 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
 
       {/* Fee Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-xs text-slate-500">Total Agreed Fee</div>
           <div className="text-xl font-bold text-slate-900 mt-1">{formatINR(s.agreed_fee)}</div>
         </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-xs text-slate-500">Total Paid</div>
           <div className="text-xl font-bold text-emerald-700 mt-1">{formatINR(s.paid_amount)}</div>
         </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-xs text-slate-500">Pending Balance</div>
           <div className="text-xl font-bold text-amber-700 mt-1">{formatINR(s.balance_fee)}</div>
         </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
           <div className="text-xs text-slate-500">Next Payment Due Date</div>
           <div className="text-xl font-bold text-slate-900 mt-1">
             {s.balance_fee <= 0 ? 'Paid in Full' : formatDateIN(s.next_due_date)}
           </div>
+        </div>
+      </div>
+
+      {/* Fee Recovery Progress Bar */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-semibold text-slate-700">Fee Collection Progress</span>
+          <span className="font-bold text-indigo-700">
+            {s.agreed_fee > 0 ? Math.min(100, Math.round((s.paid_amount / s.agreed_fee) * 100)) : 0}% Collected ({formatINR(s.paid_amount)} / {formatINR(s.agreed_fee)})
+          </span>
+        </div>
+        <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
+          <div
+            style={{
+              width: `${s.agreed_fee > 0 ? Math.min(100, Math.round((s.paid_amount / s.agreed_fee) * 100)) : 0}%`,
+            }}
+            className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-500 transition-all duration-500"
+          />
         </div>
       </div>
 
@@ -354,27 +348,21 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
           </div>
         </div>
 
-        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 shadow-sm">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
               <MessageSquare className="h-4 w-4 text-emerald-600" />
-              WhatsApp Permission & Delivery
+              WhatsApp Delivery & Group Invite
             </div>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                waConsentRec?.opt_out || waAuth?.opt_out
-                  ? 'bg-rose-50 text-rose-700'
-                  : waAuth?.eligible || s.whatsapp_consent
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-amber-50 text-amber-800'
-              }`}
-            >
-              {waConsentRec?.opt_out || waAuth?.opt_out
-                ? 'Opted Out / Declined'
-                : waAuth?.eligible || s.whatsapp_consent
-                ? 'Policy Authorized'
-                : 'Held (Policy / Exception)'}
-            </span>
+            {(waConsentRec?.opt_out || waAuth?.opt_out) ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">
+                Opted Out (STOP)
+              </span>
+            ) : (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                Active
+              </span>
+            )}
           </div>
           <div className="text-xs text-slate-800 font-medium">
             {batchGroup ? `Group: ${batchGroup.board} Class ${batchGroup.class_grade} (${batchGroup.batch || s.academic_year || '26-27'})` : `No active batch group matched (${s.board} Class ${s.class_grade}${s.academic_year ? ` · ${s.academic_year}` : ''})`}
@@ -392,46 +380,6 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
               </div>
             )}
           </div>
-          <div className="text-[11px] text-slate-500 space-y-0.5">
-            <div>
-              Authorization Source:{' '}
-              <span className="font-mono text-slate-700">
-                {waAuth?.source || s.whatsapp_auth_source || waConsentRec?.consent_source || 'N/A'}
-              </span>
-            </div>
-            {(waAuth?.reason || s.whatsapp_auth_reason) && (
-              <div>{waAuth?.reason || s.whatsapp_auth_reason}</div>
-            )}
-            {waConsentRec?.consent_timestamp && (
-              <div>Exception recorded: {formatDateIN(waConsentRec.consent_timestamp)}</div>
-            )}
-          </div>
-          {user.role === 'admin' && !s.is_historical_student && !s.is_archived && !(waConsentRec?.opt_out || waAuth?.opt_out) && (
-            <div className="pt-2 mt-2 border-t border-slate-100 space-y-2">
-              <div className="text-[11px] font-semibold text-slate-700">
-                Exception: Withdraw / Decline Permission (Admin)
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={optOutReason}
-                  onChange={(e) => setOptOutReason(e.target.value)}
-                  placeholder="Withdrawal reason"
-                  aria-label="Permission withdrawal reason"
-                  className="flex-1 min-w-0 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleMarkOptOut}
-                  disabled={savingOptOut}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0"
-                >
-                  {savingOptOut ? 'Saving...' : 'Mark Opted Out'}
-                </button>
-              </div>
-              {consentMsg && <div className="text-[11px] text-rose-700">{consentMsg}</div>}
-            </div>
-          )}
         </div>
       </div>
 
@@ -469,18 +417,19 @@ export default function StudentDetails({ user, iaNumber, onBack }: StudentDetail
                     <td className="px-4 py-3 text-slate-600">{formatIST(p.payment_date)}</td>
                     <td className="px-4 py-3">
                       {p.documind_receipt_no ? (
-                        <a
-                          href={
-                            p.documind_document_id
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const href = p.documind_document_id
                               ? `/api/v1/receipts/documents/${encodeURIComponent(p.documind_document_id)}/pdf`
-                              : p.receipt_pdf_url || `/api/v1/receipts/${encodeURIComponent(s.ia_number)}/mock-pdf`
-                          }
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-indigo-600 hover:underline font-medium"
+                              : p.receipt_pdf_url || `/api/v1/receipts/${encodeURIComponent(s.ia_number)}/mock-pdf`;
+                            openAuthorizedPdf(href, user.token, true, `${p.documind_receipt_no}.pdf`).catch((e) => setError(e.message));
+                          }}
+                          className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-800 hover:underline font-medium"
                         >
+                          <Download className="h-3.5 w-3.5" />
                           {p.documind_receipt_no}
-                        </a>
+                        </button>
                       ) : (
                         <span className="text-amber-700">Pending</span>
                       )}

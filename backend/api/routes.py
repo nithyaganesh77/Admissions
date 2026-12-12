@@ -706,7 +706,10 @@ async def dashboard_overview(period: str = "monthly"):
                                           OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
                                           OR pffs.receipt_verification_status ILIKE '%%exceeds%%') AS decreased_fee
                 FROM payment_first_fee_seen pffs
-                WHERE NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
+                LEFT JOIN students s ON s.ia_number = pffs.roll_no
+                WHERE COALESCE(pffs.dismissed, FALSE) = FALSE
+                  AND COALESCE(s.is_archived, FALSE) = FALSE
+                  AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 """
             )
             pffs_counts = cur.fetchone()
@@ -759,6 +762,7 @@ async def dashboard_overview(period: str = "monthly"):
                    OR pffs.receipt_verification_status ILIKE '%%decreased%%'
                    OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
                    OR pffs.receipt_verification_status ILIKE '%%exceeds%%')
+                  AND COALESCE(pffs.dismissed, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                   AND COALESCE(s.is_archived, FALSE) = FALSE
                 ORDER BY pffs.updated_at DESC
@@ -820,24 +824,33 @@ async def dashboard_overview(period: str = "monthly"):
             monthly = cur.fetchall()
             cur.execute(
                 f"""
-                SELECT COUNT(*) AS pending_consent
+                SELECT COALESCE(s.board, 'Other') AS board,
+                       COUNT(*) AS students,
+                       COALESCE(SUM(s.agreed_fee), 0)::float AS agreed,
+                       COALESCE(SUM(s.paid_amount), 0)::float AS collected,
+                       COALESCE(SUM(s.balance_fee), 0)::float AS pending
                 FROM students s
-                LEFT JOIN LATERAL (
-                    SELECT consent_granted, opt_out
-                    FROM whatsapp_consent_records wcr_inner
-                    WHERE RIGHT(REGEXP_REPLACE(s.parent_phone, '[^0-9]', '', 'g'), 10)
-                        = RIGHT(REGEXP_REPLACE(wcr_inner.phone, '[^0-9]', '', 'g'), 10)
-                    ORDER BY wcr_inner.updated_at DESC
-                    LIMIT 1
-                ) wcr ON TRUE
                 WHERE {real_filter}
-                  AND COALESCE(s.paid_amount, 0) > 0
-                  AND COALESCE(wcr.opt_out, FALSE) = FALSE
-                  AND COALESCE(wcr.consent_granted, FALSE) = FALSE
-                  AND COALESCE(s.whatsapp_consent, FALSE) = FALSE
+                GROUP BY COALESCE(s.board, 'Other')
+                ORDER BY collected DESC, students DESC
                 """
             )
-            pending_consent_count = int((cur.fetchone() or {}).get("pending_consent") or 0)
+            by_board = cur.fetchall()
+            cur.execute(
+                f"""
+                SELECT COALESCE(s.class_grade, 'Other') AS class_grade,
+                       COUNT(*) AS students,
+                       COALESCE(SUM(s.agreed_fee), 0)::float AS agreed,
+                       COALESCE(SUM(s.paid_amount), 0)::float AS collected,
+                       COALESCE(SUM(s.balance_fee), 0)::float AS pending
+                FROM students s
+                WHERE {real_filter}
+                GROUP BY COALESCE(s.class_grade, 'Other')
+                ORDER BY class_grade ASC
+                """
+            )
+            by_class = cur.fetchall()
+            pending_consent_count = 0
 
             settings = get_settings()
             from services.payment_first_sync_service import get_payment_sync_state
@@ -871,6 +884,8 @@ async def dashboard_overview(period: str = "monthly"):
                 },
                 "charts": {
                     "monthly": monthly,
+                    "by_board": by_board,
+                    "by_class": by_class,
                 },
                 "integration_modes": {
                     "geniecampus": settings.geniecampus_mode,

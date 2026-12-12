@@ -209,8 +209,10 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
 
     class _SpyWA(WhatsAppClient):
         async def send_template_message(self, **kwargs):
-            wa_sends.append(dict(kwargs))
-            return await super().send_template_message(**kwargs)
+            res = await super().send_template_message(**kwargs)
+            if res.get("status") not in ("duplicate_prevented", "skipped_no_authoritative_consent", "skipped_opted_out"):
+                wa_sends.append({**kwargs, "result_status": res.get("status")})
+            return res
 
     settings = get_settings()
     monkeypatch.setattr(settings, "documind_mode", "mock")
@@ -219,7 +221,7 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
     monkeypatch.setattr(settings, "geniecampus_payment_allowed_roll_nos", syn_roll)
 
     try:
-        # 1. First payment arrives WITHOUT consent and WITH next_due = NULL (Blocker 1, 2, 5, 6)
+        # 1. First payment arrives with next_due = NULL (Blocker 1, 2, 6 + Fee Payment = Terms Accepted)
         r1 = asyncio.run(
             sync_confirmed_payments(
                 conn_factory=lambda: _FakeConn(),
@@ -234,9 +236,9 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
         assert item1["contact_sync_status"] == "Saved (Test)"
         # Contact name formatted cleanly without 'Regular Batch'
         assert gc_calls[0]["name"] == "Kavya PostCut State Board 9P 26-27"
-        # WhatsApp blocked because verified consent not recorded yet
-        assert item1["whatsapp_pdf_status"] == "skipped_no_authoritative_consent"
-        assert item1["whatsapp_invite_status"] == "skipped_no_authoritative_consent"
+        # Paid fees automatically authorize WhatsApp PDF + one-time group invite under admission terms
+        assert item1["whatsapp_pdf_status"] == "sent"
+        assert item1["whatsapp_invite_status"] == "sent"
 
         # Check DocuMind payload: no payment_date, observed IST detection timestamp, unclipped verification_status
         assert "payment_date" not in dm_payloads[0]
@@ -246,20 +248,11 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
         # Check Blocker 6: partial payment with NULL next_due sends 'To Be Scheduled', NOT 'Fully Paid'
         ack_attempt = next(s for s in wa_sends if s["template_name"] == "payment_acknowledgement")
         assert ack_attempt["body_params"][6] == "To Be Scheduled"
+        grp_send = next(s for s in wa_sends if s["template_name"] == "class_group_invitation")
+        assert grp_send["body_params"][4] == grp_link
 
-        # 2. Admin records verified consent -> automatically dispatches pending PDF + one-time group invite!
+        # 2. Re-dispatching does NOT duplicate contacts, PDFs, or group invites!
         wa_sends.clear()
-        with get_db_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO whatsapp_consent_records (phone, consent_granted, opt_out, consent_source, consent_timestamp, updated_at)
-                    VALUES (%s, TRUE, FALSE, 'staff_verified_form', NOW(), NOW())
-                    ON CONFLICT (phone) DO UPDATE SET consent_granted = TRUE, opt_out = FALSE, updated_at = NOW()
-                    """,
-                    (syn_phone,),
-                )
-                cur.execute("UPDATE students SET whatsapp_consent = TRUE WHERE ia_number = %s", (syn_roll,))
         disp = asyncio.run(
             dispatch_pending_whatsapp_after_consent(
                 syn_roll,
@@ -269,11 +262,10 @@ def test_post_cutover_watermark_consent_dispatch_and_due_date_fixes_blockers_1_2
             )
         )
         assert disp["status"] == "dispatched"
-        assert disp["whatsapp_pdf_status"] == "sent"
-        assert disp["whatsapp_invite_status"] == "sent"
+        assert disp["whatsapp_pdf_status"] == "duplicate_prevented"
+        assert disp["whatsapp_invite_status"] == "skipped_already_invited"
         assert len(gc_calls) == 1  # Contact not recreated!
-        grp_send = next(s for s in wa_sends if s["template_name"] == "class_group_invitation")
-        assert grp_send["body_params"][4] == grp_link
+        assert len(wa_sends) == 0  # Already sent -> duplicate prevented!
 
         # 3. Subsequent full payment (12000 -> 30000) -> sends ONLY new PDF with 'Fully Paid', NO repeat group invite
         wa_sends.clear()
@@ -456,16 +448,55 @@ def test_overpaid_fee_isolation_recovery_and_nocache_headers(monkeypatch):
         assert "no-store" in r_stu.headers.get("cache-control", "").lower()
         assert any(item["ia_number"] == ok_roll and item["paid_amount"] == 858.0 for item in r_stu.json()["items"])
 
-        # Overview & Payments expose both the valid student and the overpaid manual verification alert + no-store headers
+        # Overview & Payments expose both the valid student and the overpaid manual verification alert + charts + no-store headers
         r_ov = client.get("/api/v1/dashboard/overview", headers=_admin_hdr())
         assert r_ov.status_code == 200
         assert "no-store" in r_ov.headers.get("cache-control", "").lower()
-        assert any(v["roll_no"] == bad_roll for v in r_ov.json()["pending_verifications"])
+        ov_data = r_ov.json()
+        assert "by_board" in ov_data["charts"] and "by_class" in ov_data["charts"]
+        ov_match = next(v for v in ov_data["pending_verifications"] if v["roll_no"] == bad_roll)
 
         r_pay = client.get("/api/v1/payments", headers=_admin_hdr())
         assert r_pay.status_code == 200
         assert "no-store" in r_pay.headers.get("cache-control", "").lower()
         assert any(d["ia_number"] == bad_roll for d in r_pay.json()["detected_increases"])
+
+        # Non-admin cannot dismiss alert; Admin Remove hides alert across overview, payments, and unchanged repeat polls
+        coun_tok = create_access_token("coun_dismiss", "counselor")
+        assert client.post(
+            f"/api/v1/payment-verifications/{ov_match['fee_id']}/dismiss",
+            headers={"Authorization": f"Bearer {coun_tok}"},
+        ).status_code == 403
+        r_dis = client.post(
+            f"/api/v1/payment-verifications/{ov_match['fee_id']}/dismiss",
+            headers=_admin_hdr(),
+        )
+        assert r_dis.status_code == 200
+        assert r_dis.json()["dismissed"] is True
+
+        assert not any(
+            v["roll_no"] == bad_roll
+            for v in client.get("/api/v1/dashboard/overview", headers=_admin_hdr()).json()["pending_verifications"]
+        )
+        assert not any(
+            d["ia_number"] == bad_roll
+            for d in client.get("/api/v1/payments", headers=_admin_hdr()).json()["detected_increases"]
+        )
+
+        # Unchanged repeat poll keeps dismissed alert hidden; later GenieCampus fix (total_fee >= fee_paid) clears dismissal & processes payment
+        res_repeat = asyncio.run(
+            sync_confirmed_payments(
+                conn_factory=lambda: _FakeConn(),
+                documind_client=DocuMindClient(),
+                contacts_client=_StubGC(),
+                whatsapp_client=WhatsAppClient(),
+            )
+        )
+        assert res_repeat["new_payments"] == 0
+        assert not any(
+            v["roll_no"] == bad_roll
+            for v in client.get("/api/v1/dashboard/overview", headers=_admin_hdr()).json()["pending_verifications"]
+        )
 
         # When GenieCampus corrects total_fee >= fee_paid, next poll automatically recovers bad_roll
         fixed_total["val"] = 24000
@@ -1116,7 +1147,7 @@ def test_admin_approved_in_person_policy_and_prepayment_exceptions(monkeypatch):
             )
 
     try:
-        # 1. Policy OFF -> Roll A payment is held accurately with zero fabricated consent rows
+        # 1. With no policy toggle needed, Roll A payment immediately authorizes via admission_terms_accepted (zero fabricated consent rows)
         res_off = asyncio.run(
             sync_confirmed_payments(
                 conn_factory=lambda: _FakeConn(),
@@ -1126,20 +1157,21 @@ def test_admin_approved_in_person_policy_and_prepayment_exceptions(monkeypatch):
             )
         )
         assert res_off["new_payments"] == 1
-        assert len(wa_sends) == 0
+        assert len(wa_sends) == 2
         item_a = next(i for i in res_off["results"] if i["ia_number"] == roll_a)
-        assert item_a["whatsapp_pdf_status"] == "skipped_no_authoritative_consent"
+        assert item_a["whatsapp_pdf_status"] == "api_accepted"
+        assert item_a["whatsapp_invite_status"] == "api_accepted"
         with get_db_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT whatsapp_consent, whatsapp_auth_source, whatsapp_auth_reason FROM students WHERE ia_number = %s", (roll_a,))
                 sa = cur.fetchone()
-                assert sa["whatsapp_consent"] is False
-                assert sa["whatsapp_auth_source"] == "held_no_authoritative_consent"
-                assert "not enabled" in (sa["whatsapp_auth_reason"] or "").lower()
+                assert sa["whatsapp_consent"] is True
+                assert sa["whatsapp_auth_source"] == "admission_terms_accepted"
+                assert "admission terms" in (sa["whatsapp_auth_reason"] or "").lower()
                 cur.execute("SELECT 1 FROM whatsapp_consent_records WHERE phone = %s", (phone_a,))
                 assert cur.fetchone() is None
 
-        # 2. Non-admin cannot approve admission policy; Admin approves policy -> dispatches held Roll A
+        # 2. Non-admin cannot approve admission policy; Admin policy API remains intact if ever audited
         coun_tok = create_access_token("coun_pol", "counselor")
         assert client.put(
             "/api/v1/whatsapp/consent-policy",
@@ -1159,10 +1191,6 @@ def test_admin_approved_in_person_policy_and_prepayment_exceptions(monkeypatch):
         assert r_pol.status_code == 200
         assert r_pol.json()["policy"]["in_person_policy_enabled"] is True
         assert r_pol.json()["policy"]["policy_mode"] == "in_person_admission_sop"
-
-        # Worker recovery sweeps held Roll A cleanly
-        retry_res = asyncio.run(reconcile_and_retry_whatsapp_outbox(documind_client=stub_dm, whatsapp_client=WhatsAppClient()))
-        assert any(r["ia_number"] == roll_a and r["status"] == "api_accepted" for r in retry_res["results"])
 
         # 3. Record pre-payment declined exception for Roll C BEFORE payment arrives; historical phone blocked (403)
         with get_db_conn() as conn:

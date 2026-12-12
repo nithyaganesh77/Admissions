@@ -173,19 +173,9 @@ async def list_students(
     if consent_status and consent_status != "All":
         cs = consent_status.strip().lower()
         if cs == "pending":
-            conditions.append(
-                "COALESCE(wcr.opt_out, FALSE) = FALSE "
-                "AND COALESCE(wcr.consent_granted, FALSE) = FALSE "
-                "AND COALESCE(s.whatsapp_consent, FALSE) = FALSE "
-                "AND NOT (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL)"
-            )
+            conditions.append("1 = 0")
         elif cs == "granted":
-            conditions.append(
-                "COALESCE(wcr.opt_out, FALSE) = FALSE "
-                "AND (COALESCE(wcr.consent_granted, FALSE) = TRUE "
-                "OR COALESCE(s.whatsapp_consent, FALSE) = TRUE "
-                "OR (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL))"
-            )
+            conditions.append("COALESCE(wcr.opt_out, FALSE) = FALSE")
         elif cs in ("opted_out", "opt_out"):
             conditions.append("COALESCE(wcr.opt_out, FALSE) = TRUE")
 
@@ -270,19 +260,15 @@ async def list_students(
                 r["whatsapp_opt_out"] = opt_out
                 wcr_granted = bool(r.pop("wcr_consent_granted", False))
                 wcp_enabled = bool(r.pop("wcp_policy_enabled", False))
-                r["whatsapp_consent"] = bool(
-                    not opt_out and (r.get("whatsapp_consent") or wcr_granted or wcp_enabled)
-                )
+                r["whatsapp_consent"] = not opt_out
                 if opt_out:
                     r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or r.get("whatsapp_consent_source") or "parent_opted_out"
                 elif wcr_granted:
                     r["whatsapp_auth_source"] = r.get("whatsapp_consent_source") or r.get("whatsapp_auth_source") or "explicit_consent_record"
                 elif wcp_enabled:
                     r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "admission_policy_in_person_sop"
-                elif r["whatsapp_consent"]:
-                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "explicit_student_record"
                 else:
-                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "held_no_authoritative_consent"
+                    r["whatsapp_auth_source"] = r.get("whatsapp_auth_source") or "admission_terms_accepted"
                 r["is_test_record"] = r["ia_number"].startswith(("IA-TEST", "IA-DUMMY", "IA64278", "IA74278"))
                 r["eligibility_label"] = "Historical Student" if r.get("is_historical_student") else "New Eligible Admission"
 
@@ -304,21 +290,7 @@ async def list_students(
                 "AND s.ia_number NOT LIKE 'IA-HIST%' AND s.ia_number NOT LIKE 'IA-PDFTEST%' "
                 "AND s.ia_number NOT LIKE 'IA64278%' AND s.ia_number NOT LIKE 'IA74278%'"
             )
-            cur.execute(
-                f"""
-                SELECT COUNT(*) AS cnt
-                FROM students s
-                {consent_join}
-                WHERE {s_eligible_filter}
-                  AND COALESCE(s.is_archived, FALSE) = FALSE
-                  AND COALESCE(s.paid_amount, 0) > 0
-                  AND COALESCE(wcr.opt_out, FALSE) = FALSE
-                  AND COALESCE(wcr.consent_granted, FALSE) = FALSE
-                  AND COALESCE(s.whatsapp_consent, FALSE) = FALSE
-                  AND NOT (COALESCE(wcp.in_person_policy_enabled, FALSE) = TRUE AND wcp.approved_by IS NOT NULL)
-                """
-            )
-            pending_consent_count = int((cur.fetchone() or {}).get("cnt") or 0)
+            pending_consent_count = 0
 
             cur.execute(
                 f"""
@@ -1108,6 +1080,7 @@ async def list_payments(
                    OR pffs.receipt_verification_status ILIKE '%%decreased%%'
                    OR pffs.receipt_verification_status ILIKE '%%manual verification%%'
                    OR pffs.receipt_verification_status ILIKE '%%exceeds%%')
+                  AND COALESCE(pffs.dismissed, FALSE) = FALSE
                   AND COALESCE(s.is_archived, FALSE) = FALSE
                   AND NOT EXISTS (SELECT 1 FROM historical_student_baseline hb WHERE hb.roll_no = pffs.roll_no)
                 ORDER BY pffs.updated_at DESC
@@ -2225,3 +2198,40 @@ async def delete_consent_exception(
         details={"previous_source": target_row.get("consent_source"), "updated_students": updated_students},
     )
     return {"deleted": True, "masked_phone": mask_phone(target_phone), "updated_students": updated_students}
+
+
+@ui_router.post("/payment-verifications/{fee_id}/dismiss")
+async def dismiss_payment_verification_alert(
+    fee_id: int,
+    user: dict = Depends(require_role("admin")),
+):
+    """Dismiss / remove a payment verification alert banner card without altering GenieCampus or future valid payments."""
+    from api.routes import _write_audit
+
+    actor = str(user.get("username") or "admin")
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE payment_first_fee_seen
+                SET dismissed = TRUE,
+                    dismissed_at = NOW(),
+                    dismissed_by = %s,
+                    updated_at = NOW()
+                WHERE remote_fee_id = %s
+                RETURNING remote_fee_id, roll_no, receipt_verification_status
+                """,
+                (actor, fee_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Verification alert not found.")
+
+    _write_audit(
+        actor,
+        str(user.get("role") or "admin"),
+        "payment_verification_dismissed",
+        f"{row['roll_no']}:{fee_id}",
+        details={"fee_id": fee_id, "roll_no": row["roll_no"], "previous_status": row.get("receipt_verification_status")},
+    )
+    return {"dismissed": True, "fee_id": fee_id, "roll_no": row["roll_no"]}
